@@ -67,9 +67,14 @@ def probe_audio_duration(audio_path: str | Path) -> float:
         return 0.0
 
 
-def format_edge_tts_rate(speed_pct: int) -> str:
-    """Format speed percentage (-25 to +35) into Edge-TTS rate string (e.g. '+15%', '-10%')."""
-    clamped = max(-25, min(35, int(speed_pct)))
+def format_edge_tts_rate(speed_pct: int, max_pct: int = 35) -> str:
+    """Format speed percentage into Edge-TTS rate string (e.g. '+15%', '-10%').
+
+    Manual UI control clamps to -25..+35; the auto-fit pass may request higher
+    rates (up to ``max_pct``) so long Khmer lines fit their video slots instead
+    of being chopped off mid-sentence by the mixer.
+    """
+    clamped = max(-25, min(int(max_pct), int(speed_pct)))
     return f"{clamped:+d}%"
 
 
@@ -87,6 +92,69 @@ def resolve_segment_voice(seg: Segment, settings: AppSettings) -> str:
     if mode == "female":
         return female_voice
     return female_voice if seg.gender == "F" else male_voice
+
+
+# Auto-fit caps: above this rate speech gets too chipmunky, but a complete
+# sentence at +90% is still better than a hard mid-word cut in the final mix.
+AUTO_FIT_MAX_PCT = 90
+AUTO_FIT_MARGIN_PCT = 5
+AUTO_FIT_ATTEMPTS = 2
+
+
+def _fit_rate_pct(current_pct: int, tts_dur: float, slot: float) -> int:
+    """Estimate the absolute Edge-TTS rate % needed to fit ``tts_dur`` into ``slot``."""
+    ratio = max(1.0, float(tts_dur) / max(0.1, float(slot)))
+    implied = (1.0 + float(current_pct) / 100.0) * ratio
+    needed = int(round((implied - 1.0) * 100.0)) + AUTO_FIT_MARGIN_PCT
+    return min(max(int(current_pct) + 5, needed), AUTO_FIT_MAX_PCT)
+
+
+async def _synthesize_with_autofit(
+    text: str,
+    voice: str,
+    seg: Segment,
+    out_path: Path,
+    progress_cb: Optional[Callable[[str, float], None]] = None,
+    progress_frac: float = 0.0,
+    on_retry: Optional[Callable[[int, int, Exception], None]] = None,
+) -> float:
+    """Synthesize a segment, then re-synthesize faster when it overflows its slot.
+
+    Returns the final audio duration. Overflow beyond the slot is what makes the
+    mixer hard-cut a clip mid-sentence, so fitting the speech rate is what keeps
+    sentences complete.
+    """
+    dur = await _synthesize_edge_tts_file(text, voice, seg.speed_pct, out_path, on_retry=on_retry)
+    used_pct = int(seg.speed_pct)
+
+    slot = seg.slot_duration
+    attempts = 0
+    while slot > 0.3 and dur > slot * 1.02 and attempts < AUTO_FIT_ATTEMPTS:
+        attempts += 1
+        new_pct = _fit_rate_pct(used_pct, dur, slot)
+        if new_pct <= used_pct + 2:
+            break  # already at the cap
+        if progress_cb:
+            progress_cb(
+                f"Auto-fit segment #{seg.id}: speech {dur:.2f}s > slot {slot:.2f}s, retrying at {new_pct:+d}%...",
+                progress_frac,
+            )
+        dur2 = await _synthesize_edge_tts_file(
+            text,
+            voice,
+            new_pct,
+            out_path,
+            on_retry=on_retry,
+            max_pct=AUTO_FIT_MAX_PCT,
+        )
+        if dur2 <= dur:
+            used_pct = new_pct
+            dur = dur2
+        if dur <= slot * 1.02:
+            break
+
+    seg.auto_speed_pct = used_pct if attempts else 0
+    return dur
 
 
 async def _edge_tts_save_with_retries(
@@ -165,9 +233,10 @@ async def _synthesize_edge_tts_file(
     out_path: Path,
     retries: int = EDGE_TTS_ATTEMPTS,
     on_retry: Optional[Callable[[int, int, Exception], None]] = None,
+    max_pct: int = 35,
 ) -> float:
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    rate_str = format_edge_tts_rate(speed_pct)
+    rate_str = format_edge_tts_rate(speed_pct, max_pct=max_pct)
     tmp_path = out_path.with_suffix(".mp3.tmp")
 
     try:
@@ -224,13 +293,24 @@ async def synthesize_single_segment_async(
     out_path = project.project_dir / f"seg_{seg.id:04d}.mp3"
     sig = seg.compute_tts_signature()
 
-    if not force and out_path.is_file() and seg.tts_signature == sig and out_path.stat().st_size > 0:
+    cached_ok = (
+        not force
+        and out_path.is_file()
+        and seg.tts_signature == sig
+        and out_path.stat().st_size > 0
+    )
+    # Pre-auto-fit cache: an overflowing cached clip without a recorded auto-fit
+    # rate predates the fitting pass - re-synthesize it once so it fits.
+    if cached_ok and seg.has_duration_overflow and not seg.auto_speed_pct:
+        cached_ok = False
+
+    if cached_ok:
         if seg.tts_duration <= 0.0:
             seg.tts_duration = probe_audio_duration(out_path)
         seg.tts_audio_path = str(out_path)
         return out_path
 
-    dur = await _synthesize_edge_tts_file(text, voice, seg.speed_pct, out_path)
+    dur = await _synthesize_with_autofit(text, voice, seg, out_path)
     seg.tts_audio_path = str(out_path)
     seg.tts_duration = round(dur, 3)
     seg.tts_signature = sig
@@ -278,7 +358,17 @@ async def synthesize_project_segments_async(
         out_path = project.project_dir / f"seg_{seg.id:04d}.mp3"
         sig = seg.compute_tts_signature()
 
-        if not force and out_path.is_file() and seg.tts_signature == sig and out_path.stat().st_size > 0:
+        cached_ok = (
+            not force
+            and out_path.is_file()
+            and seg.tts_signature == sig
+            and out_path.stat().st_size > 0
+        )
+        # Pre-auto-fit cache: overflowing cached clips get re-synthesized once.
+        if cached_ok and seg.has_duration_overflow and not seg.auto_speed_pct:
+            cached_ok = False
+
+        if cached_ok:
             if seg.tts_duration <= 0.0:
                 seg.tts_duration = probe_audio_duration(out_path)
             seg.tts_audio_path = str(out_path)
@@ -304,11 +394,13 @@ async def synthesize_project_segments_async(
                         done_count / total if total else 0.0,
                     )
 
-            dur = await _synthesize_edge_tts_file(
+            dur = await _synthesize_with_autofit(
                 seg.khmer_text.strip(),
                 voice,
-                seg.speed_pct,
+                seg,
                 out_path,
+                progress_cb=progress_cb,
+                progress_frac=done_count / total if total else 0.0,
                 on_retry=_retry_notice,
             )
             seg.tts_audio_path = str(out_path)

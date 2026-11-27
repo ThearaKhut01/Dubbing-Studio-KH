@@ -116,18 +116,49 @@ def build_dubbed_mix_wav(
     progress_cb: ProgressCallback = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> Path:
-    """Stream-mix Khmer dubbed clips + ducked no_vocals.wav into dubbed_mix.wav with flat RAM usage."""
+    """Stream-mix Khmer dubbed clips + ducked no_vocals.wav into dubbed_mix.wav with flat RAM usage.
+
+    Original voice handling (project.original_voice_mode):
+      - "remove"      : professional dub - only dub voice + background stem (default)
+      - "keep_ducked" : also mix the original vocals stem back in, ducked under the
+                        dub (voice-over style). Requires a real Demucs separation;
+                        when the background stem is silent (Demucs bypassed) the
+                        original voice cannot be isolated, so it is skipped with a
+                        warning instead of duplicating the full original audio.
+    """
     out_path = out_wav_path or (project.project_dir / "dubbed_mix.wav")
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     sfx_path = Path(project.no_vocals_path) if project.no_vocals_path else None
     sfx_sf: Optional[sf.SoundFile] = None
+    background_is_silent = True
 
     total_dur = float(project.duration or 0.0)
     if sfx_path and sfx_path.is_file():
         sfx_sf = sf.SoundFile(str(sfx_path), mode="r")
         sfx_dur = sfx_sf.frames / float(sfx_sf.samplerate)
         total_dur = max(total_dur, sfx_dur)
+        # Cheap separation check: a real Demucs stem has music/SFX energy while a
+        # bypassed project writes a fully silent stem.
+        probe = sfx_sf.read(min(sfx_sf.frames, int(sfx_sf.samplerate * 10)), dtype="float32", always_2d=True)
+        background_is_silent = float(np.sqrt(np.mean(probe**2) + 1e-12)) < 1e-4
+        del probe
+
+    original_voice_mode = getattr(project, "original_voice_mode", "remove")
+    vocals_path = Path(project.vocals_path) if project.vocals_path else None
+    vocals_sf: Optional[sf.SoundFile] = None
+    keep_original = False
+    if original_voice_mode == "keep_ducked":
+        if background_is_silent:
+            if progress_cb:
+                progress_cb(
+                    "Original voice kept skipped: Demucs was bypassed (no isolated vocals stem). "
+                    "Disable 'Bypass Demucs' and re-run separation for voice-over mixing.",
+                    0.12,
+                )
+        elif vocals_path and vocals_path.is_file():
+            vocals_sf = sf.SoundFile(str(vocals_path), mode="r")
+            keep_original = True
 
     if project.segments:
         last_seg_end = max(max(s.end, s.start + s.tts_duration) for s in project.segments)
@@ -192,6 +223,20 @@ def build_dubbed_mix_wav(
 
                 sfx_chunk *= sfx_gain
 
+                # 1b. Read original-vocals chunk (voice-over mode only)
+                vocals_chunk = np.zeros((c_len, 2), dtype=np.float32)
+                if vocals_sf is not None and c_start < vocals_sf.frames:
+                    vocals_sf.seek(c_start)
+                    raw_voc = vocals_sf.read(min(c_len, vocals_sf.frames - c_start), dtype="float32", always_2d=True)
+                    if raw_voc.shape[1] == 1:
+                        raw_voc = np.repeat(raw_voc, 2, axis=1)
+                    elif raw_voc.shape[1] > 2:
+                        raw_voc = raw_voc[:, :2]
+                    if raw_voc.shape[0] < c_len:
+                        vocals_chunk[: raw_voc.shape[0]] = raw_voc
+                    else:
+                        vocals_chunk = raw_voc
+
                 # 2. Mix overlapping Khmer TTS clips into speech_chunk
                 speech_chunk = np.zeros((c_len, 2), dtype=np.float32)
                 for seg_start_f, seg_max_end_f, clip_path in active_clips:
@@ -212,11 +257,25 @@ def build_dubbed_mix_wav(
                     dst_e = ov_end - c_start
                     src_s = ov_start - seg_start_f
                     src_e = ov_end - seg_start_f
-                    speech_chunk[dst_s:dst_e] += clip_audio[src_s:src_e]
+                    piece = clip_audio[src_s:src_e]
 
-                # 3. Apply smooth SFX ducking and soft clip protection
+                    # Overflowed clip truncated by the next cue: fade the tail so a
+                    # mid-word cut becomes a smooth fade instead of a hard chop.
+                    if seg_start_f + clip_audio.shape[0] > seg_max_end_f and ov_end >= clip_end_f:
+                        n_fade = min(int(0.08 * MIX_SAMPLE_RATE), piece.shape[0])
+                        if n_fade > 0:
+                            ramp = np.linspace(1.0, 0.0, n_fade, dtype=np.float32)[:, None]
+                            piece = piece.copy()
+                            piece[-n_fade:] *= ramp
+
+                    speech_chunk[dst_s:dst_e] += piece
+
+                # 3. Apply smooth ducking and soft clip protection. The same
+                # envelope ducks background AND original voice under the dub.
                 duck_env = _compute_duck_envelope(speech_chunk, duck_gain, MIX_SAMPLE_RATE)
                 mixed = speech_chunk + (sfx_chunk * duck_env)
+                if keep_original:
+                    mixed = mixed + (vocals_chunk * duck_env)
                 peak = float(np.max(np.abs(mixed))) if mixed.size > 0 else 0.0
                 if peak > 0.98:
                     mixed = np.tanh(mixed * 0.95)
@@ -231,6 +290,8 @@ def build_dubbed_mix_wav(
     finally:
         if sfx_sf is not None:
             sfx_sf.close()
+        if vocals_sf is not None:
+            vocals_sf.close()
 
     return out_path
 

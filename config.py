@@ -38,9 +38,18 @@ VOICE_LABELS = {
 }
 
 VOICE_MODE_OPTIONS = {
-    "auto": "Auto Detect",
+    "auto": "Auto Detect (Male / Female)",
     "male": "Piseth (Male) only",
     "female": "Sreymom (Female) only",
+}
+
+# How the original voice behaves in the final dubbed mix:
+#   "remove"      -> professional dub: only dub voice + background music/SFX stem
+#   "keep_ducked" -> mix the original vocals stem back in, ducked under the dub
+#                    (voice-over reference style; needs a real Demucs separation)
+ORIGINAL_VOICE_MODE_OPTIONS = {
+    "remove": "Removed (professional dub)",
+    "keep_ducked": "Keep ducked (voice-over style)",
 }
 
 SOURCE_LANGUAGE_OPTIONS = {
@@ -217,6 +226,7 @@ class AppSettings:
     sfx_volume_db: float = -2.0
     ducking_db: float = -10.0
     burn_subtitles: bool = False
+    original_voice_mode: str = "remove"  # "remove" | "keep_ducked" (see ORIGINAL_VOICE_MODE_OPTIONS)
     batch_output_dir: str = str(EXPORTS_BATCH_DIR)
 
     @classmethod
@@ -229,6 +239,8 @@ class AppSettings:
             valid.voxcpm2_coming_soon = cls().voxcpm2_coming_soon
         if valid.edge_voice_mode not in VOICE_MODE_OPTIONS:
             valid.edge_voice_mode = "auto"
+        if valid.original_voice_mode not in ORIGINAL_VOICE_MODE_OPTIONS:
+            valid.original_voice_mode = "remove"
         return valid
 
     def to_dict(self) -> dict[str, Any]:
@@ -272,6 +284,7 @@ class Segment:
     gender: str = "M"  # "M" | "F"
     voice: str = "km-KH-PisethNeural"
     speed_pct: int = 0  # -25 to +35
+    auto_speed_pct: int = 0  # speech rate actually applied after auto-fit (0 = none)
     tts_audio_path: str = ""
     tts_duration: float = 0.0
     tts_signature: str = ""
@@ -306,6 +319,7 @@ class Segment:
             "gender",
             "voice",
             "speed_pct",
+            "auto_speed_pct",
             "tts_audio_path",
             "tts_duration",
             "tts_signature",
@@ -345,6 +359,7 @@ class ProjectState:
     sfx_volume_db: float = -2.0
     ducking_db: float = -10.0
     burn_subtitles: bool = False
+    original_voice_mode: str = "remove"  # "remove" | "keep_ducked"
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 
@@ -390,6 +405,7 @@ class ProjectState:
             sfx_volume_db=float(data.get("sfx_volume_db", -2.0)),
             ducking_db=float(data.get("ducking_db", -10.0)),
             burn_subtitles=bool(data.get("burn_subtitles", False)),
+            original_voice_mode=str(data.get("original_voice_mode", "remove")),
             created_at=float(data.get("created_at", time.time())),
             updated_at=float(data.get("updated_at", time.time())),
         )
@@ -421,6 +437,7 @@ def create_project(
         sfx_volume_db=settings.sfx_volume_db,
         ducking_db=settings.ducking_db,
         burn_subtitles=settings.burn_subtitles,
+        original_voice_mode=settings.original_voice_mode,
     )
     proj.project_dir.mkdir(parents=True, exist_ok=True)
     save_project(proj)

@@ -25,6 +25,7 @@ from config import (
     EXPORTS_DIR,
     GEMINI_MODEL_CHOICES,
     KHMER_VOICES,
+    ORIGINAL_VOICE_MODE_OPTIONS,
     ProjectState,
     SOURCE_LANGUAGE_OPTIONS,
     SUPPORTED_VIDEO_EXTS,
@@ -1129,8 +1130,15 @@ def main_page() -> None:
                             ui.switch(
                                 "Bypass Demucs",
                                 value=ctrl.settings.bypass_demucs,
-                                on_change=lambda e: (setattr(ctrl.settings, "bypass_demucs", bool(e.value)), save_settings(ctrl.settings)),
-                            ).props("color=amber dense")
+                                on_change=lambda e: (
+                                    setattr(ctrl.settings, "bypass_demucs", bool(e.value)),
+                                    save_settings(ctrl.settings),
+                                    _sync_bypass_warning(),
+                                ),
+                            ).props("color=amber dense").tooltip(
+                                "OFF (recommended): Demucs removes the original voice so dubs are professional. "
+                                "ON: mixes lose all background music/SFX."
+                            )
 
                         if coming_soon:
                             ui.button("Coming Soon").props("outline disable dense size=sm color=grey")
@@ -2132,6 +2140,45 @@ def main_page() -> None:
 
                     burn_switch.on("update:model-value", _on_burn_change)
 
+                    with ui.row().classes("w-full items-center justify-between gap-2"):
+                        ui.label("Original Voice").classes("text-xs text-gray-300")
+                        orig_voice_hint = ui.label("").classes("text-[10px] text-gray-500")
+
+                    def _on_orig_voice_change(e):
+                        mode = e.value or "remove"
+                        ctrl.settings.original_voice_mode = mode
+                        save_settings(ctrl.settings)
+                        if ctrl.project:
+                            ctrl.project.original_voice_mode = mode
+                            save_project(ctrl.project)
+                        orig_voice_hint.text = (
+                            "Original vocals mixed back, ducked under the dub."
+                            if mode == "keep_ducked"
+                            else "Professional dub: original voice fully removed."
+                        )
+                        if mode == "keep_ducked" and ctrl.settings.bypass_demucs:
+                            ui.notify(
+                                "Bypass Demucs is ON - there is no isolated vocals stem, so the original voice "
+                                "cannot be kept. Turn off 'Bypass Demucs' and run Separation first.",
+                                type="warning", multi_line=True,
+                            )
+
+                    original_voice_sel = ui.select(
+                        options=ORIGINAL_VOICE_MODE_OPTIONS,
+                        value=ctrl.settings.original_voice_mode,
+                        on_change=_on_orig_voice_change,
+                    ).props("dark outlined dense").classes("flex-1")
+
+                    bypass_warn_lbl = ui.label(
+                        "⚠ Bypass Demucs is ON: separation is skipped, so mixes have NO background music/SFX "
+                        "(fully silent background) and the original voice cannot be removed from the dub. "
+                        "Turn it off in 'Models & Hardware' and run Separation."
+                    ).classes("text-[10px] text-amber-400 leading-snug")
+                    bypass_warn_lbl.visible = ctrl.settings.bypass_demucs
+
+                    def _sync_bypass_warning() -> None:
+                        bypass_warn_lbl.visible = bool(ctrl.settings.bypass_demucs)
+
         # ----------------------------------------------------------------------
         # PANE 4 (Bottom Full-Width): Multi-Track Magnetic Timeline
         # ----------------------------------------------------------------------
@@ -2453,6 +2500,13 @@ def main_page() -> None:
             duck_slider.value = ctrl.project.ducking_db
             duck_db_lbl.text = f"{ctrl.project.ducking_db:+.1f} dB"
             burn_switch.value = ctrl.project.burn_subtitles
+            if ctrl.project.original_voice_mode:
+                original_voice_sel.value = ctrl.project.original_voice_mode
+                orig_voice_hint.text = (
+                    "Original vocals mixed back, ducked under the dub."
+                    if ctrl.project.original_voice_mode == "keep_ducked"
+                    else "Professional dub: original voice fully removed."
+                )
         render_script_bin()
         render_video_monitor()
         render_inspector()
