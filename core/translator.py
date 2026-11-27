@@ -165,6 +165,29 @@ def _translate_batch_gemini(
     return _extract_json_payload(_retry_with_backoff(_call))
 
 
+def _translate_batch_gemini_chat(
+    project: ProjectState,
+    prompt: str,
+    batch_index: int,
+    total_batches: int,
+    progress_cb: ProgressCallback = None,
+) -> dict:
+    """Translate one batch through the Gemini Chat website account pool.
+
+    No Gemini API is used: the pool drives an isolated browser session of the
+    normal Gemini Chat website for the assigned Google account. If Google shows
+    a limit/restriction message the job pauses with progress saved - accounts
+    are never rotated past limits automatically.
+    """
+    from core.gemini_pool import get_pool
+
+    pool = get_pool()
+    raw = pool.translate_batch_via_chat(
+        project, prompt, batch_index, total_batches, progress_cb=progress_cb
+    )
+    return _extract_json_payload(raw)
+
+
 def _translate_batch_custom_openai(
     settings: AppSettings,
     prompt: str,
@@ -331,6 +354,17 @@ def translate_project_segments(
     total_pending = len(pending_indices)
     translated_total = 0
 
+    pool = None
+    if provider == "gemini_chat":
+        from core.gemini_pool import get_pool
+
+        pool = get_pool()
+        if force:
+            pool.store.reset_batches(str(project.project_id))
+        # Absolute batch index: stable across interrupted-job resumes because
+        # translated_batches_done persists in project.json.
+        job_total_batches = max(1, (project.translated_batches_done + total_pending + batch_size - 1) // batch_size)
+
     for pos in range(0, total_pending, batch_size):
         if cancel_event and cancel_event.is_set():
             raise InterruptedError("Translation cancelled by user.")
@@ -352,6 +386,11 @@ def translate_project_segments(
 
         if provider == "gemini":
             payload = _translate_batch_gemini(settings, prompt)
+        elif provider == "gemini_chat":
+            abs_batch_index = project.translated_batches_done
+            payload = _translate_batch_gemini_chat(
+                project, prompt, abs_batch_index, job_total_batches, progress_cb=progress_cb
+            )
         elif provider == "custom_openai":
             payload = _translate_batch_custom_openai(settings, prompt)
         else:
@@ -361,9 +400,15 @@ def translate_project_segments(
         project.translated_batches_done += 1
         save_project(project)
 
+        if pool is not None:
+            pool.record_batch_success(str(project.project_id), abs_batch_index)
+
         # Gentle pacing between batches for Free Tier RPM limits
         if pos + batch_size < total_pending and provider == "gemini":
             time.sleep(0.35)
+
+    if pool is not None:
+        pool.complete_job(str(project.project_id))
 
     if progress_cb:
         progress_cb(f"Translation complete: {translated_total} lines translated to Khmer.", 1.0)

@@ -33,13 +33,17 @@ numpy>=1.26.0
 scipy>=1.11.0
 soundfile>=0.12.1
 
-# Translation Providers (Gemini, OpenAI-Compatible, Local NLLB-200)
+# Translation Providers (Gemini, Gemini Chat browser pool, OpenAI-Compatible, Local NLLB-200)
 google-genai>=1.0.0
 openai>=1.50.0
 transformers>=4.45.2
 huggingface-hub>=0.26.0
 sentencepiece>=0.2.0
 accelerate>=0.34.0
+
+# Gemini Chat Account Pool (browser-based translation via the Gemini website)
+# After installing, also run: playwright install chromium
+playwright>=1.45.0
 
 # Khmer Text-to-Speech (Active Engine)
 # 7.x is required: Microsoft's endpoint rejects older clients with HTTP 403

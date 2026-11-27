@@ -182,7 +182,7 @@ class AppSettings:
     bypass_demucs: bool = False
 
     # Translation Provider
-    translation_provider: str = "gemini"  # "gemini" | "custom_openai" | "nllb200"
+    translation_provider: str = "gemini"  # "gemini" | "gemini_chat" (browser pool) | "custom_openai" | "nllb200"
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.5-flash"
     gemini_custom_model: str = ""

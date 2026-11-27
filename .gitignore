@@ -18,6 +18,12 @@ user_settings.json
 .env
 .env.*
 
+# --- Gemini Chat account pool (logins & local DB) ---
+gemini_profiles/
+gemini_pool.db
+gemini_pool.db-wal
+gemini_pool.db-shm
+
 # --- IDE / editor ---
 .idea/
 .vscode/

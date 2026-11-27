@@ -43,6 +43,7 @@ from config import (
     save_project,
     save_settings,
 )
+from core.gemini_pool import get_pool
 from core.audio_separator import (
     compute_waveform_peaks,
     probe_media_info,
@@ -924,7 +925,12 @@ def main_page() -> None:
                     label="Source Language",
                 ).props("dark outlined dense").classes("w-44")
                 batch_provider = ui.select(
-                    options={"gemini": "Google Gemini API", "custom_openai": "Custom OpenAI API", "nllb200": "Offline NLLB-200"},
+                    options={
+                        "gemini": "Google Gemini API",
+                        "gemini_chat": "Gemini Chat (Browser Pool)",
+                        "custom_openai": "Custom OpenAI API",
+                        "nllb200": "Offline NLLB-200",
+                    },
                     value=ctrl.settings.translation_provider,
                     label="Translation Engine",
                 ).props("dark outlined dense").classes("w-52")
@@ -1165,6 +1171,7 @@ def main_page() -> None:
         provider_sel = ui.select(
             options={
                 "gemini": "Google Gemini API (Free Tier / Pro)",
+                "gemini_chat": "Gemini Chat Website (Account Pool / No API key)",
                 "custom_openai": "Custom OpenAI-Compatible API",
                 "nllb200": "Offline Local (NLLB-200)",
             },
@@ -1336,6 +1343,344 @@ def main_page() -> None:
                     ui.button("Upload Reference (Soon)", icon="upload_file").props("outline disable color=grey dense")
 
     # ==========================================================================
+    # Gemini Chat Account Pool Manager
+    # ==========================================================================
+    async def _gp_confirm(title: str, message: str) -> bool:
+        """Small awaitable confirmation dialog (returns True on Confirm)."""
+        with ui.dialog() as d, ui.card().classes("bg-[#1D1D21] border border-[#2A2A30] p-5").style("width: min(420px, 92vw);"):
+            ui.label(title).classes("text-base font-bold text-red-400")
+            ui.label(message).classes("text-xs text-gray-200 mt-1")
+            with ui.row().classes("w-full justify-end gap-2 mt-4"):
+                ui.button("Cancel", on_click=lambda: d.submit(False)).props("flat color=grey")
+                ui.button("Confirm", icon="delete_forever", on_click=lambda: d.submit(True)).props("color=negative")
+        return bool(await d)
+
+    async def _gp_prompt_text(title: str, value: str) -> Optional[str]:
+        """Small awaitable text-input dialog (returns None on Cancel)."""
+        with ui.dialog() as d, ui.card().classes("bg-[#1D1D21] border border-[#2A2A30] p-5").style("width: min(420px, 92vw);"):
+            inp = ui.input(label=title, value=value).props("dark outlined dense").classes("w-full")
+            with ui.row().classes("w-full justify-end gap-2 mt-4"):
+                ui.button("Cancel", on_click=lambda: d.submit(None)).props("flat color=grey")
+                ui.button("Save", on_click=lambda: d.submit(inp.value or None)).props("color=cyan text-color=black")
+        return await d
+
+    gemini_pool_dialog = ui.dialog()
+    with gemini_pool_dialog, ui.card().classes("bg-[#161618] border border-[#2A2A30] p-5").style(
+        "width: min(920px, 96vw); max-width: 96vw; max-height: 92vh;"
+    ):
+        with ui.row().classes("w-full items-center justify-between"):
+            with ui.row().classes("items-center gap-2"):
+                ui.icon("manage_accounts", color="#00E5FF").classes("text-2xl")
+                ui.label("Gemini Chat Account Pool").classes("text-lg font-bold text-white")
+            with ui.row().classes("items-center gap-1"):
+                ui.button("Refresh", icon="refresh", on_click=lambda: _render_gemini_pool()).props(
+                    "flat dense color=cyan size=sm"
+                )
+                ui.button(icon="close", on_click=gemini_pool_dialog.close).props("flat round dense color=grey")
+
+        ui.label(
+            "Manage your own Google accounts for browser-based Gemini Chat translation (no Gemini API). "
+            "Sign in manually inside each isolated browser profile. If Google shows a limit message, the "
+            "affected job pauses with progress saved - accounts are never rotated past limits automatically."
+        ).classes("text-[11px] text-gray-400 mt-1")
+
+        pool_stats_row = ui.row().classes("w-full gap-2 flex-wrap mt-2")
+        pool_accounts_box = ui.column().classes("w-full gap-1 mt-2")
+        pool_new_row = ui.row().classes("w-full items-center gap-2 mt-1")
+        pool_jobs_box = ui.column().classes("w-full gap-1 mt-2")
+        pool_activity_box = ui.column().classes("w-full gap-1 mt-2")
+
+        STATUS_BADGE_COLORS = {
+            "AVAILABLE": ("positive", "text-black"),
+            "CONNECTED": ("cyan-8", "text-black"),
+            "DISCONNECTED": ("grey-7", "text-white"),
+            "LOGIN_REQUIRED": ("amber-8", "text-black"),
+            "SESSION_EXPIRED": ("orange-8", "text-black"),
+            "NEEDS_ATTENTION": ("deep-orange-6", "text-white"),
+            "LIMIT_REACHED": ("negative", "text-white"),
+            "DISABLED": ("grey-9", "text-gray-400"),
+        }
+
+        def _pool_status_badge(status: str):
+            color, text_color = STATUS_BADGE_COLORS.get(status, ("grey", "text-white"))
+            return ui.badge(status, color=color).classes(f"text-[10px] {text_color} font-semibold")
+
+        def _render_pool_stats() -> None:
+            pool_stats_row.clear()
+            with pool_stats_row:
+                st = get_pool().stats()
+                chips = [
+                    ("Total Accounts", st["total"], "#26262B", "text-white"),
+                    ("Connected", st["connected"], "#00838F", "text-white"),
+                    ("Available", st["available"], "#00875A", "text-white"),
+                    ("Need Attention", st["attention"], "#B45309", "text-white"),
+                    ("Active Jobs", st["active_jobs"], "#1E5BB8", "text-white"),
+                    ("Paused Jobs", st["paused_jobs"], "#C2410C", "text-white"),
+                ]
+                for label, value, color, tcolor in chips:
+                    with ui.card().classes("p-2 min-w-[110px] flex-1").style(f"background: {color};"):
+                        ui.label(str(value)).classes(f"text-xl font-bold {tcolor} text-center")
+                        ui.label(label).classes(f"text-[10px] {tcolor} text-center opacity-80")
+
+        def _render_pool_accounts() -> None:
+            pool_accounts_box.clear()
+            accounts = get_pool().store.list_accounts()
+            with pool_accounts_box:
+                ui.label(f"Accounts ({len(accounts)}/5)").classes("text-sm font-semibold text-[#00E5FF]")
+                if not accounts:
+                    ui.label("No accounts yet. Add your first Google account below.").classes(
+                        "text-xs text-gray-500 py-2"
+                    )
+                for acc in accounts:
+                    status = acc["status"]
+                    with ui.row().classes(
+                        "w-full items-center justify-between bg-[#1D1D21] border border-[#2A2A30] rounded px-2 py-1.5 gap-2 flex-wrap"
+                    ):
+                        with ui.row().classes("items-center gap-2 min-w-0 flex-1"):
+                            _pool_status_badge(status)
+                            ui.label(acc["label"]).classes("text-xs font-bold text-white truncate max-w-[150px]")
+                            if acc["email"]:
+                                ui.label(acc["email"]).classes("text-[11px] text-gray-400 truncate max-w-[180px]")
+                            if acc["note"]:
+                                ui.label(acc["note"]).classes("text-[10px] text-gray-500 truncate max-w-[220px]")
+                        with ui.row().classes("items-center gap-0.5 flex-wrap"):
+
+                            async def _pool_sign_in(aid=acc["id"]):
+                                try:
+                                    await run.io_bound(get_pool().sign_in, aid)
+                                    ui.notify(
+                                        "Browser window opened - sign in with this account's Google login, "
+                                        "then press 'I Signed In'.",
+                                        type="info", multi_line=True,
+                                    )
+                                except Exception as exc:
+                                    ui.notify(f"Sign-in failed: {exc}", type="negative", multi_line=True)
+                                _render_gemini_pool()
+
+                            async def _pool_confirm_login(aid=acc["id"]):
+                                try:
+                                    status, detail = await run.io_bound(get_pool().confirm_sign_in, aid)
+                                    ui.notify(
+                                        f"{status}: {detail[:120]}",
+                                        type="positive" if status == "CONNECTED" else "warning",
+                                        multi_line=True,
+                                    )
+                                except Exception as exc:
+                                    ui.notify(f"Check failed: {exc}", type="negative", multi_line=True)
+                                _render_gemini_pool()
+
+                            async def _pool_check(aid=acc["id"]):
+                                try:
+                                    status, detail = await run.io_bound(get_pool().check_account, aid)
+                                    ui.notify(
+                                        f"{status}: {detail[:120]}",
+                                        type="positive" if status in ("CONNECTED", "AVAILABLE") else "warning",
+                                        multi_line=True,
+                                    )
+                                except Exception as exc:
+                                    ui.notify(f"Check failed: {exc}", type="negative", multi_line=True)
+                                _render_gemini_pool()
+
+                            async def _pool_open_chat(aid=acc["id"]):
+                                try:
+                                    await run.io_bound(get_pool()._session(aid).open_for_login)
+                                    ui.notify("Gemini chat window opened for this account.", type="info")
+                                except Exception as exc:
+                                    ui.notify(f"Open failed: {exc}", type="negative", multi_line=True)
+
+                            async def _pool_close_session(aid=acc["id"]):
+                                await run.io_bound(get_pool().close_session, aid)
+                                _render_gemini_pool()
+
+                            async def _pool_rename(aid=acc["id"], old=acc["label"]):
+                                new_label = await _gp_prompt_text(f"Rename account '{old}'", old)
+                                if new_label and new_label.strip():
+                                    get_pool().rename_account(aid, new_label.strip())
+                                    _render_gemini_pool()
+
+                            async def _pool_remove(aid=acc["id"], name=acc["label"]):
+                                ok = await _gp_confirm(
+                                    f"Remove '{name}'?",
+                                    "Its isolated browser profile and saved login data will be deleted from disk.",
+                                )
+                                if not ok:
+                                    return
+                                get_pool().remove_account(aid)
+                                ui.notify(f"Removed account '{name}'.", type="positive")
+                                _render_gemini_pool()
+
+                            if status == "LOGIN_REQUIRED":
+                                ui.button("I Signed In", on_click=_pool_confirm_login).props(
+                                    "flat dense size=xs color=positive"
+                                )
+                            if status == "LIMIT_REACHED":
+
+                                def _pool_clear_limit(aid=acc["id"]):
+                                    get_pool().clear_limit(aid)
+                                    ui.notify("Account marked available again.", type="positive")
+                                    _render_gemini_pool()
+
+                                ui.button(icon="check_circle", on_click=_pool_clear_limit).props(
+                                    "flat round dense size=xs color=positive"
+                                ).tooltip("Acknowledge limit & mark available")
+                            ui.button(icon="login", on_click=_pool_sign_in).props("flat round dense size=xs color=cyan").tooltip(
+                                "Open browser for manual sign-in"
+                            )
+                            ui.button(icon="sync", on_click=_pool_check).props("flat round dense size=xs color=grey").tooltip(
+                                "Check status against Gemini"
+                            )
+                            ui.button(icon="chat", on_click=_pool_open_chat).props("flat round dense size=xs color=grey").tooltip(
+                                "Open Gemini chat window"
+                            )
+                            if status == "CONNECTED":
+                                ui.button(icon="logout", on_click=_pool_close_session).props(
+                                    "flat round dense size=xs color=grey"
+                                ).tooltip("Close session (login stays saved)")
+
+                            def _pool_toggle_enable(aid=acc["id"], was_enabled=acc["enabled"]):
+                                get_pool().set_enabled(aid, not was_enabled)
+                                _render_gemini_pool()
+
+                            ui.button(
+                                "Enable" if not acc["enabled"] else "Disable",
+                                on_click=_pool_toggle_enable,
+                            ).props("flat dense size=xs color=grey")
+                            ui.button(icon="edit", on_click=_pool_rename).props("flat round dense size=xs color=grey").tooltip(
+                                "Rename"
+                            )
+                            ui.button(icon="delete", on_click=_pool_remove).props("flat round dense size=xs color=red").tooltip(
+                                "Remove account + profile"
+                            )
+
+        def _render_pool_add_row() -> None:
+            pool_new_row.clear()
+            with pool_new_row:
+                new_lbl = ui.input(label="Account Name", placeholder="e.g. Account 1 (personal)").props(
+                    "dark outlined dense"
+                ).classes("flex-1 min-w-[200px]")
+
+                def _pool_add():
+                    try:
+                        account = get_pool().add_account(new_lbl.value or "")
+                        ui.notify(f"Added '{account['label']}'. Use the login button to sign in manually.", type="positive")
+                    except ValueError as exc:
+                        ui.notify(str(exc), type="warning")
+                    _render_gemini_pool()
+
+                async def _pool_check_all():
+                    ui.notify("Checking all account sessions...", type="info")
+                    results = await run.io_bound(get_pool().check_all_accounts)
+                    bad = [r for r in results if r["status"] not in ("CONNECTED", "AVAILABLE")]
+                    ui.notify(
+                        f"Checked {len(results)} account(s); {len(bad)} need attention." if results else "No enabled accounts.",
+                        type="warning" if bad else "positive", multi_line=True,
+                    )
+                    _render_gemini_pool()
+
+                async def _pool_close_all():
+                    await run.io_bound(get_pool().close_all_sessions)
+                    ui.notify("All browser sessions closed (logins stay saved).", type="info")
+                    _render_gemini_pool()
+
+                ui.button("Add Account", icon="person_add", on_click=_pool_add).props("color=cyan text-color=black dense")
+                ui.button("Check All", icon="fact_check", on_click=_pool_check_all).props("outline color=cyan dense")
+                ui.button("Close All Sessions", icon="cancel_presentation", on_click=_pool_close_all).props(
+                    "outline color=grey dense"
+                )
+
+        def _render_pool_jobs() -> None:
+            pool_jobs_box.clear()
+            jobs = get_pool().store.list_jobs(limit=12)
+            with pool_jobs_box:
+                ui.label("Translation Jobs").classes("text-sm font-semibold text-[#00E5FF]")
+                if not jobs:
+                    ui.label("No translation jobs yet. Select the 'Gemini Chat Website' provider, then run Translate.").classes(
+                        "text-xs text-gray-500 py-2"
+                    )
+                for job in jobs:
+                    done, total = job["done_batches"], job["total_batches"]
+                    pct = int(100 * done / total) if total else 0
+                    jcolor = {"active": "positive", "paused": "amber-8", "completed": "cyan-8", "error": "negative"}.get(
+                        job["status"], "grey"
+                    )
+                    with ui.row().classes(
+                        "w-full items-center justify-between bg-[#1D1D21] border border-[#2A2A30] rounded px-2 py-1.5 gap-2 flex-wrap"
+                    ):
+                        with ui.row().classes("items-center gap-2 min-w-0 flex-1"):
+                            ui.badge(job["status"].upper(), color=jcolor).classes("text-[10px] text-black font-semibold")
+                            ui.label(job["project_name"] or job["project_id"]).classes(
+                                "text-xs text-gray-200 truncate max-w-[240px]"
+                            )
+                            ui.label(f"{done}/{total} batches ({pct}%)").classes("text-[11px] font-mono text-[#00E5FF]")
+                            if job["account_label"]:
+                                ui.label(f"via {job['account_label']}").classes("text-[11px] text-gray-400")
+                            if job["detail"]:
+                                ui.label(job["detail"]).classes("text-[10px] text-amber-400 truncate max-w-[220px]")
+                        with ui.row().classes("items-center gap-1"):
+                            accounts = get_pool().store.list_accounts()
+                            if accounts:
+                                acc_opts = {str(a["id"]): a["label"] for a in accounts}
+                                reassign_sel = ui.select(
+                                    options=acc_opts,
+                                    value=str(job["account_id"]) if job["account_id"] else None,
+                                    label="Assign",
+                                ).props("dark outlined dense").classes("w-36")
+
+                                def _pool_reassign(pid=job["project_id"], sel=reassign_sel):
+                                    if not sel.value:
+                                        ui.notify("Pick an account first.", type="warning")
+                                        return
+                                    get_pool().reassign_job(pid, int(sel.value))
+                                    ui.notify("Job reassigned.", type="positive")
+                                    _render_gemini_pool()
+
+                                ui.button("Set", on_click=_pool_reassign).props("flat dense size=xs color=cyan")
+                            if job["status"] == "paused":
+                                def _pool_resume(pid=job["project_id"]):
+                                    get_pool().resume_job(pid)
+                                    ui.notify("Job resumed - run Translate again to continue.", type="positive")
+                                    _render_gemini_pool()
+
+                                ui.button("Resume", icon="play_arrow", on_click=_pool_resume).props(
+                                    "flat dense size=xs color=positive"
+                                )
+
+        def _render_pool_activity() -> None:
+            pool_activity_box.clear()
+            events = get_pool().activity_log(limit=30)
+            with pool_activity_box:
+                with ui.row().classes("w-full items-center justify-between"):
+                    ui.label("Activity Log").classes("text-sm font-semibold text-[#00E5FF]")
+
+                    def _pool_copy_log():
+                        lines = [
+                            f"[{time.strftime('%m-%d %H:%M:%S', time.localtime(e['ts']))}] {e['event']}"
+                            + (f" ({e['account_label']})" if e.get("account_label") else "")
+                            + (f" - {e['detail']}" if e["detail"] else "")
+                            for e in get_pool().activity_log(limit=200)
+                        ]
+                        ui.run_javascript(f"navigator.clipboard.writeText({json.dumps(chr(10).join(lines))})")
+                        ui.notify(f"Copied {len(lines)} activity entries.", type="positive")
+
+                    ui.button("Copy", icon="content_copy", on_click=_pool_copy_log).props("flat dense size=sm color=grey")
+                with ui.element("div").classes(
+                    "w-full max-h-[180px] overflow-y-auto nle-scroll bg-[#0B0B0D] border border-[#2A2A30] rounded px-2 py-1 font-mono"
+                ):
+                    if not events:
+                        ui.label("(no activity yet)").classes("text-[10px] text-gray-500")
+                    for e in events:
+                        stamp = time.strftime("%m-%d %H:%M:%S", time.localtime(e["ts"]))
+                        who = e.get("account_label") or "-"
+                        line = f"[{stamp}] {e['event']} ({who})" + (f" - {e['detail']}" if e["detail"] else "")
+                        ui.label(line).classes("text-[10px] text-gray-300 leading-tight break-all")
+
+        def _render_gemini_pool() -> None:
+            _render_pool_stats()
+            _render_pool_accounts()
+            _render_pool_add_row()
+            _render_pool_jobs()
+            _render_pool_activity()
+    # ==========================================================================
     # Top Header & Studio Automation / Manual Pipeline Bar
     # ==========================================================================
     with ui.header().classes("bg-[#161618] border-b border-[#2A2A30] px-4 py-2 flex-col gap-2"):
@@ -1396,6 +1741,12 @@ def main_page() -> None:
                     icon="record_voice_over",
                     on_click=voice_dialog.open,
                 ).props("outline color=amber dense")
+
+                ui.button(
+                    "Gemini Pool",
+                    icon="manage_accounts",
+                    on_click=lambda: (_render_gemini_pool(), gemini_pool_dialog.open()),
+                ).props("outline color=cyan dense")
 
         # Pipeline Bar + Progress Status
         with ui.row().classes("w-full items-center justify-between flex-wrap gap-2"):
