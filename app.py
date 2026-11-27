@@ -1513,7 +1513,7 @@ def main_page() -> None:
             # PANE 1 (Top-Left): Paginated Script Bin
             # ------------------------------------------------------------------
             with ui.column().classes(
-                "col-span-1 lg:col-span-4 nle-panel p-2.5 h-[360px] lg:h-full min-w-0 min-h-0 flex flex-col gap-2 overflow-hidden"
+                "col-span-1 lg:col-span-4 nle-panel p-2.5 h-[360px] lg:h-full min-w-0 min-h-0 flex flex-col flex-nowrap gap-2 overflow-hidden"
             ):
                 with ui.row().classes("w-full items-center justify-between"):
                     ui.label("Script Bin").classes("text-sm font-bold text-[#00E5FF]")
@@ -1600,7 +1600,7 @@ def main_page() -> None:
             # PANE 2 (Top-Center): Live Video Monitor
             # ------------------------------------------------------------------
             with ui.column().classes(
-                "col-span-1 lg:col-span-4 nle-panel p-2.5 h-[340px] lg:h-full min-w-0 min-h-0 flex flex-col justify-between gap-2 overflow-hidden"
+                "col-span-1 lg:col-span-4 nle-panel p-2.5 h-[340px] lg:h-full min-w-0 min-h-0 flex flex-col flex-nowrap justify-between gap-2 overflow-hidden"
             ):
                 with ui.row().classes("w-full items-center justify-between shrink-0"):
                     ui.label("Video Monitor").classes("text-sm font-bold text-[#00E5FF]")
@@ -1660,7 +1660,7 @@ def main_page() -> None:
             # PANE 3 (Top-Right): Clip & Audio Mixer Inspector
             # ------------------------------------------------------------------
             with ui.column().classes(
-                "col-span-1 lg:col-span-4 nle-panel p-2.5 h-auto lg:h-full min-w-0 min-h-0 flex flex-col gap-2 overflow-y-auto nle-scroll"
+                "col-span-1 lg:col-span-4 nle-panel p-2.5 h-auto lg:h-full min-w-0 min-h-0 flex flex-col flex-nowrap gap-2 overflow-y-auto nle-scroll"
             ):
                 ui.label("Clip & Audio Mixer Inspector").classes("text-sm font-bold text-[#00E5FF]")
                 inspector_box = ui.column().classes("w-full gap-2")
