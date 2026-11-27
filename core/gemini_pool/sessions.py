@@ -125,7 +125,21 @@ class SessionWorker:
         self._page = None
         self.is_open = False
 
+    @staticmethod
+    def _is_target_closed_error(exc: BaseException) -> bool:
+        text = str(exc).lower()
+        return "has been closed" in text or "target closed" in text or "browser has crashed" in text
+
     def _ensure_browser(self, headful: bool = True) -> None:
+        # Self-heal: if the browser window was closed/crashed since the last use,
+        # tear the dead context down and relaunch fresh.
+        if getattr(self, "_pw", None) is not None and getattr(self, "_context", None) is not None:
+            try:
+                self._page.evaluate("1")
+            except Exception as exc:  # noqa: BLE001
+                if self._is_target_closed_error(exc) or "closed" in str(exc).lower() or "crashed" in str(exc).lower():
+                    self._teardown()
+                # other errors (e.g. page-side JS issues) keep the context
         if getattr(self, "_pw", None) is not None and self._context is not None:
             return
         try:
@@ -136,16 +150,41 @@ class SessionWorker:
             ) from exc
 
         self._pw = sync_playwright().start()
-        self._context = self._pw.chromium.launch_persistent_context(
+        # Google refuses sign-in from automation-flagged browsers ("This browser
+        # or app may not be secure"). Two configuration-level fixes:
+        #   1. drive the real installed Chrome (or Edge) instead of bundled Chromium
+        #   2. strip the default automation switch so the browser is not marked
+        #      with navigator.webdriver
+        # No stealth injection, no CAPTCHA bypassing: if Google still requires
+        # extra verification, the user completes it in the opened window.
+        base_kwargs = dict(
             user_data_dir=str(self.user_data_dir),
             headless=not headful,
             viewport={"width": 1280, "height": 860},
+            ignore_default_args=["--enable-automation"],
             args=[
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--disable-session-crashed-bubble",
+                "--disable-blink-features=AutomationControlled",
             ],
         )
+        last_error: Optional[Exception] = None
+        self._context = None
+        for channel in ("chrome", "msedge", None):
+            try:
+                if channel:
+                    self._context = self._pw.chromium.launch_persistent_context(channel=channel, **base_kwargs)
+                    self._browser_channel = channel
+                else:
+                    self._context = self._pw.chromium.launch_persistent_context(**base_kwargs)
+                    self._browser_channel = "bundled-chromium"
+                break
+            except Exception as exc:  # noqa: BLE001 - try the next channel
+                last_error = exc
+        if self._context is None:
+            raise SessionError(f"Could not launch a browser for the session: {last_error}")
+
         self._page = self._context.pages[0] if self._context.pages else self._context.new_page()
         self.is_open = True
 
@@ -173,6 +212,18 @@ class SessionWorker:
 
         editor = page.locator('div[contenteditable="true"]').first
         if editor.count() > 0:
+            # Gemini shows an editor even when signed out - only trust CONNECTED
+            # when no "Sign in" affordance is visible. The first matching element
+            # can be a hidden span, so scan several matches for any visible one.
+            sign_locs = page.locator('a:has-text("Sign in"), button:has-text("Sign in")')
+            for i in range(min(sign_locs.count(), 6)):
+                try:
+                    if sign_locs.nth(i).is_visible():
+                        return "LOGIN_REQUIRED", "Sign in button visible (profile is not signed in)"
+                except Exception:  # noqa: BLE001 - probe best-effort only
+                    continue
+            if "sign in to save activity" in body_text:
+                return "LOGIN_REQUIRED", "Gemini shows its sign-in prompt (profile is not signed in)"
             return "CONNECTED", "Gemini chat editor visible (signed in)"
 
         if "gemini.google.com" in url:
@@ -186,12 +237,38 @@ class SessionWorker:
         try:
             page.goto(GEMINI_APP_URL, timeout=45_000, wait_until="domcontentloaded")
         except Exception as exc:
-            return f"NEEDS_ATTENTION", f"Navigation failed: {exc}"
+            if self._is_target_closed_error(exc):
+                # Window closed mid-flight: relaunch once and try again.
+                self._teardown()
+                self._ensure_browser(headful=headful)
+                try:
+                    self._page.goto(GEMINI_APP_URL, timeout=45_000, wait_until="domcontentloaded")
+                except Exception as exc2:  # noqa: BLE001
+                    return "NEEDS_ATTENTION", f"Navigation failed after relaunch: {exc2}"
+            else:
+                return "NEEDS_ATTENTION", f"Navigation failed: {exc}"
         page.wait_for_timeout(2500)  # allow redirect / app shell to settle
         status, detail = self._read_state()
         return status, detail
 
     def _send_prompt(self, prompt: str, reply_timeout: float) -> str:
+        """Self-healing wrapper: relaunch once when the window was closed/crashed."""
+        last_exc: Optional[Exception] = None
+        for attempt in (1, 2):
+            try:
+                return self._send_prompt_once(prompt, reply_timeout)
+            except Exception as exc:  # noqa: BLE001
+                if isinstance(exc, (LoginRequiredError, LimitReachedError)):
+                    raise
+                if attempt == 1 and self._is_target_closed_error(exc):
+                    self._teardown()
+                    last_exc = exc
+                    continue
+                raise SessionError(f"Gemini interaction failed: {exc}") from exc
+        raise SessionError(f"Gemini interaction failed after relaunch: {last_exc}")
+
+    def _send_prompt_once(self, prompt: str, reply_timeout: float) -> str:
+        self._ensure_browser(headful=True)
         page = self._page
         if page is None:
             raise SessionError("Session page is not open")
