@@ -1,0 +1,361 @@
+"""Memory-safe streaming audio mixer, SFX ducking, SRT exporter, and FFmpeg MP4 muxer."""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+import math
+from pathlib import Path
+import subprocess
+import threading
+from typing import Callable, Optional
+
+import numpy as np
+import soundfile as sf
+
+from config import (
+    EXPORTS_DIR,
+    ProjectState,
+    Segment,
+    resolve_khmer_font_path,
+)
+from core.transcriber import segments_to_srt_text
+
+ProgressCallback = Optional[Callable[[str, float], None]]
+
+MIX_SAMPLE_RATE = 44100
+MIX_CHANNELS = 2
+CHUNK_SECONDS = 10.0
+
+
+def db_to_linear(db: float) -> float:
+    return float(10.0 ** (float(db) / 20.0))
+
+
+def _decode_clip_to_stereo_float32(audio_path: Path, sample_rate: int = MIX_SAMPLE_RATE) -> np.ndarray:
+    """Decode an audio clip (mp3/wav) to 44.1kHz stereo float32 via FFmpeg pipe."""
+    cmd = [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-i",
+        str(audio_path),
+        "-f",
+        "f32le",
+        "-acodec",
+        "pcm_f32le",
+        "-ar",
+        str(sample_rate),
+        "-ac",
+        "2",
+        "pipe:1",
+    ]
+    res = subprocess.run(cmd, capture_output=True)
+    if res.returncode != 0 or not res.stdout:
+        return np.zeros((0, 2), dtype=np.float32)
+    arr = np.frombuffer(res.stdout, dtype=np.float32)
+    frames = arr.size // 2
+    if frames <= 0:
+        return np.zeros((0, 2), dtype=np.float32)
+    return arr[: frames * 2].reshape(frames, 2).copy()
+
+
+class _BoundedClipCache:
+    """Tiny LRU cache so clips crossing a 10s chunk boundary are decoded only once."""
+
+    def __init__(self, max_items: int = 8) -> None:
+        self._max = max_items
+        self._store: OrderedDict[str, np.ndarray] = OrderedDict()
+
+    def get(self, path: Path) -> np.ndarray:
+        key = str(path)
+        if key in self._store:
+            self._store.move_to_end(key)
+            return self._store[key]
+        arr = _decode_clip_to_stereo_float32(path)
+        self._store[key] = arr
+        if len(self._store) > self._max:
+            self._store.popitem(last=False)
+        return arr
+
+
+def _compute_duck_envelope(
+    speech_chunk: np.ndarray,
+    duck_gain: float,
+    sample_rate: int = MIX_SAMPLE_RATE,
+) -> np.ndarray:
+    """Compute smooth per-sample SFX ducking gain envelope for a single 10s chunk."""
+    n = speech_chunk.shape[0]
+    if n == 0 or duck_gain >= 0.999:
+        return np.ones((n, 1), dtype=np.float32)
+
+    # Detect active speech in 20ms windows, pad by 120ms attack/release, smooth with box filter
+    win = max(1, int(0.02 * sample_rate))
+    mono_abs = np.max(np.abs(speech_chunk), axis=1)
+    active = (mono_abs > 0.004).astype(np.float32)
+
+    pad = int(0.14 * sample_rate)
+    if np.any(active > 0):
+        kernel = np.ones(pad * 2 + 1, dtype=np.float32)
+        dilated = np.convolve(active, kernel, mode="same")
+        mask = np.clip(dilated, 0.0, 1.0)
+        # Smooth edges over 80ms
+        smooth_len = max(1, int(0.08 * sample_rate))
+        smooth_k = np.ones(smooth_len, dtype=np.float32) / float(smooth_len)
+        mask = np.convolve(mask, smooth_k, mode="same")
+        mask = np.clip(mask, 0.0, 1.0)
+    else:
+        mask = np.zeros(n, dtype=np.float32)
+
+    gain = 1.0 - mask * (1.0 - duck_gain)
+    return gain[:, None].astype(np.float32)
+
+
+def build_dubbed_mix_wav(
+    project: ProjectState,
+    out_wav_path: Optional[Path] = None,
+    progress_cb: ProgressCallback = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> Path:
+    """Stream-mix Khmer dubbed clips + ducked no_vocals.wav into dubbed_mix.wav with flat RAM usage."""
+    out_path = out_wav_path or (project.project_dir / "dubbed_mix.wav")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    sfx_path = Path(project.no_vocals_path) if project.no_vocals_path else None
+    sfx_sf: Optional[sf.SoundFile] = None
+
+    total_dur = float(project.duration or 0.0)
+    if sfx_path and sfx_path.is_file():
+        sfx_sf = sf.SoundFile(str(sfx_path), mode="r")
+        sfx_dur = sfx_sf.frames / float(sfx_sf.samplerate)
+        total_dur = max(total_dur, sfx_dur)
+
+    if project.segments:
+        last_seg_end = max(max(s.end, s.start + s.tts_duration) for s in project.segments)
+        total_dur = max(total_dur, last_seg_end)
+
+    total_dur = max(1.0, total_dur)
+    total_frames = int(round(total_dur * MIX_SAMPLE_RATE))
+    chunk_frames = int(CHUNK_SECONDS * MIX_SAMPLE_RATE)
+
+    # Pre-index synthesized segments sorted by start time
+    active_clips: list[tuple[int, int, Path]] = []
+    sorted_segs = sorted(project.segments, key=lambda s: (s.start, s.id))
+    for i, seg in enumerate(sorted_segs):
+        clip_path = Path(seg.tts_audio_path) if seg.tts_audio_path else (project.project_dir / f"seg_{seg.id:04d}.mp3")
+        if not clip_path.is_file():
+            continue
+        start_f = max(0, int(round(seg.start * MIX_SAMPLE_RATE)))
+        # Prevent runaway clip from colliding into the very next cue if it's heavily overflowed
+        if i + 1 < len(sorted_segs):
+            next_start_f = max(start_f + 1, int(round(sorted_segs[i + 1].start * MIX_SAMPLE_RATE)))
+            max_end_f = next_start_f
+        else:
+            max_end_f = total_frames
+        active_clips.append((start_f, max_end_f, clip_path))
+
+    sfx_gain = db_to_linear(project.sfx_volume_db)
+    duck_gain = db_to_linear(project.ducking_db)
+    clip_cache = _BoundedClipCache(max_items=8)
+    num_chunks = max(1, math.ceil(total_frames / chunk_frames))
+
+    try:
+        with sf.SoundFile(
+            str(out_path),
+            mode="w",
+            samplerate=MIX_SAMPLE_RATE,
+            channels=MIX_CHANNELS,
+            subtype="PCM_16",
+        ) as dst_sf:
+            for c_idx in range(num_chunks):
+                if cancel_event and cancel_event.is_set():
+                    raise InterruptedError("Audio mixing cancelled by user.")
+
+                c_start = c_idx * chunk_frames
+                c_end = min(total_frames, c_start + chunk_frames)
+                c_len = c_end - c_start
+
+                # 1. Read SFX chunk
+                if sfx_sf is not None and c_start < sfx_sf.frames:
+                    sfx_sf.seek(c_start)
+                    raw_sfx = sfx_sf.read(min(c_len, sfx_sf.frames - c_start), dtype="float32", always_2d=True)
+                    if raw_sfx.shape[1] == 1:
+                        raw_sfx = np.repeat(raw_sfx, 2, axis=1)
+                    elif raw_sfx.shape[1] > 2:
+                        raw_sfx = raw_sfx[:, :2]
+                    if raw_sfx.shape[0] < c_len:
+                        sfx_chunk = np.zeros((c_len, 2), dtype=np.float32)
+                        sfx_chunk[: raw_sfx.shape[0]] = raw_sfx
+                    else:
+                        sfx_chunk = raw_sfx
+                else:
+                    sfx_chunk = np.zeros((c_len, 2), dtype=np.float32)
+
+                sfx_chunk *= sfx_gain
+
+                # 2. Mix overlapping Khmer TTS clips into speech_chunk
+                speech_chunk = np.zeros((c_len, 2), dtype=np.float32)
+                for seg_start_f, seg_max_end_f, clip_path in active_clips:
+                    if seg_start_f >= c_end:
+                        break
+                    if seg_max_end_f <= c_start:
+                        continue
+                    clip_audio = clip_cache.get(clip_path)
+                    if clip_audio.shape[0] == 0:
+                        continue
+                    clip_end_f = min(seg_max_end_f, seg_start_f + clip_audio.shape[0])
+                    ov_start = max(c_start, seg_start_f)
+                    ov_end = min(c_end, clip_end_f)
+                    if ov_end <= ov_start:
+                        continue
+
+                    dst_s = ov_start - c_start
+                    dst_e = ov_end - c_start
+                    src_s = ov_start - seg_start_f
+                    src_e = ov_end - seg_start_f
+                    speech_chunk[dst_s:dst_e] += clip_audio[src_s:src_e]
+
+                # 3. Apply smooth SFX ducking and soft clip protection
+                duck_env = _compute_duck_envelope(speech_chunk, duck_gain, MIX_SAMPLE_RATE)
+                mixed = speech_chunk + (sfx_chunk * duck_env)
+                peak = float(np.max(np.abs(mixed))) if mixed.size > 0 else 0.0
+                if peak > 0.98:
+                    mixed = np.tanh(mixed * 0.95)
+
+                dst_sf.write(np.clip(mixed, -1.0, 1.0))
+
+                if progress_cb and (c_idx % 3 == 0 or c_idx == num_chunks - 1):
+                    progress_cb(
+                        f"Streaming audio mix ({c_idx + 1}/{num_chunks} chunks)...",
+                        (c_idx + 1) / num_chunks,
+                    )
+    finally:
+        if sfx_sf is not None:
+            sfx_sf.close()
+
+    return out_path
+
+
+def export_project_srt(
+    project: ProjectState,
+    out_srt_path: Optional[Path] = None,
+    use_khmer: bool = True,
+) -> Path:
+    """Export project segments as UTF-8 .srt file."""
+    EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    stem = Path(project.video_name or project.project_id).stem
+    target = out_srt_path or (EXPORTS_DIR / f"{stem}_kh.srt")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    content = segments_to_srt_text(project.segments, use_khmer=use_khmer)
+    target.write_text(content, encoding="utf-8")
+    return target
+
+
+def _escape_ffmpeg_filter_path(path: Path) -> str:
+    """Escape Windows/POSIX path for FFmpeg libass/subtitles filter."""
+    posix = path.resolve().as_posix()
+    # Escape drive colon e.g. C:/ -> C\:/
+    posix = posix.replace(":", r"\:")
+    posix = posix.replace("'", r"\'")
+    return posix
+
+
+def export_project_mp4(
+    project: ProjectState,
+    out_mp4_path: Optional[Path] = None,
+    burn_subtitles: Optional[bool] = None,
+    progress_cb: ProgressCallback = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> Path:
+    """Mix dubbed Khmer audio + ducked SFX and mux onto video (copy video or burn Khmer subs)."""
+    EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    stem = Path(project.video_name or project.project_id).stem
+    target_mp4 = out_mp4_path or (EXPORTS_DIR / f"{stem}_kh_dubbed.mp4")
+    target_mp4.parent.mkdir(parents=True, exist_ok=True)
+
+    if progress_cb:
+        progress_cb("Building streaming Khmer + ducked SFX mix...", 0.1)
+
+    mix_wav = build_dubbed_mix_wav(
+        project,
+        progress_cb=lambda msg, p: progress_cb(msg, 0.1 + p * 0.5) if progress_cb else None,
+        cancel_event=cancel_event,
+    )
+
+    if cancel_event and cancel_event.is_set():
+        raise InterruptedError("Export cancelled by user.")
+
+    do_burn = project.burn_subtitles if burn_subtitles is None else bool(burn_subtitles)
+
+    if not do_burn:
+        if progress_cb:
+            progress_cb("Muxing dubbed audio onto original video (-c:v copy -c:a aac -b:a 192k)...", 0.7)
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(project.video_path),
+            "-i",
+            str(mix_wav),
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-shortest",
+            str(target_mp4),
+        ]
+    else:
+        srt_path = export_project_srt(project, project.project_dir / "burn_subs.srt", use_khmer=True)
+        font_path = resolve_khmer_font_path()
+        esc_srt = _escape_ffmpeg_filter_path(srt_path)
+        if font_path:
+            esc_fonts_dir = _escape_ffmpeg_filter_path(font_path.parent)
+            font_name = font_path.stem.replace("-", " ")
+            sub_filter = (
+                f"subtitles='{esc_srt}':fontsdir='{esc_fonts_dir}':"
+                f"force_style='FontName={font_name},FontSize=22,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2,Shadow=1'"
+            )
+        else:
+            sub_filter = f"subtitles='{esc_srt}'"
+
+        if progress_cb:
+            progress_cb("Encoding MP4 with burned-in Khmer subtitles...", 0.7)
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(project.video_path),
+            "-i",
+            str(mix_wav),
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-vf",
+            sub_filter,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "19",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-shortest",
+            str(target_mp4),
+        ]
+
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if res.returncode != 0 or not target_mp4.is_file():
+        raise RuntimeError(f"FFmpeg MP4 export failed:\n{res.stderr.strip()}")
+
+    if progress_cb:
+        progress_cb(f"Exported MP4: {target_mp4.name}", 1.0)
+    return target_mp4

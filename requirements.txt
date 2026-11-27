@@ -1,0 +1,58 @@
+# ==============================================================================
+# Dubbing Studio KH - Python Dependencies
+# ==============================================================================
+# IMPORTANT: PyTorch CPU vs. NVIDIA CUDA Installation
+# ------------------------------------------------------------------------------
+# 1. Create & activate a virtual environment (recommended, Python 3.10 - 3.13):
+#      python -m venv .venv
+#      .venv\Scripts\activate          (Windows PowerShell/CMD)
+#      source .venv/bin/activate       (Linux/macOS)
+#
+# 2. Install PyTorch FIRST based on your hardware (keep torch & torchaudio versions matched):
+#    - NVIDIA GPU (CUDA 12.4):
+#        pip install torch==2.7.0 torchaudio==2.7.0 --index-url https://download.pytorch.org/whl/cu124
+#    - CPU-Only:
+#        pip install torch==2.7.0 torchaudio==2.7.0 --index-url https://download.pytorch.org/whl/cpu
+#
+# 3. Install all remaining dependencies:
+#      pip install -r requirements.txt
+# ==============================================================================
+
+# Web / Desktop UI
+nicegui>=2.9.0,<3.0.0
+
+# Audio Separation & Speech Recognition
+demucs==4.0.1
+faster-whisper==1.1.1
+ctranslate2>=4.6.0
+# ctranslate2 4.6.x imports pkg_resources, which was removed in setuptools >= 82
+setuptools<81
+
+# Audio Processing & Streaming I/O
+numpy>=1.26.0
+scipy>=1.11.0
+soundfile>=0.12.1
+
+# Translation Providers (Gemini, OpenAI-Compatible, Local NLLB-200)
+google-genai>=1.0.0
+openai>=1.50.0
+transformers>=4.45.2
+huggingface-hub>=0.26.0
+sentencepiece>=0.2.0
+accelerate>=0.34.0
+
+# Khmer Text-to-Speech (Active Engine)
+# 7.x is required: Microsoft's endpoint rejects older clients with HTTP 403
+# because they do not send the Sec-MS-GEC DRM token.
+edge-tts==7.3.1
+
+# Async & Utilities
+aiofiles>=23.2.1
+requests>=2.31.0
+
+# Note: Torch & Torchaudio are listed as fallback if not pre-installed via step 2.
+# These MUST stay pinned to the same version. A torch/torchaudio mismatch makes
+# Demucs fail with "OSError: [WinError 127] The specified procedure could not be found"
+# because demucs -> openunmix -> torchaudio loads a DLL built against a different torch.
+torch==2.7.0
+torchaudio==2.7.0

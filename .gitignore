@@ -1,0 +1,32 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.python-version
+
+# --- App runtime data (large / machine-specific) ---
+models_cache/
+workspace/
+exports/
+exports_batch/
+*.tmp
+
+# --- Secrets & personal settings ---
+user_settings.json
+.env
+.env.*
+
+# --- IDE / editor ---
+.idea/
+.vscode/
+*.swp
+
+# --- OS junk ---
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# --- Logs ---
+*.log
