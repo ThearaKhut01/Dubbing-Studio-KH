@@ -29,6 +29,7 @@ from config import (
     SOURCE_LANGUAGE_OPTIONS,
     SUPPORTED_VIDEO_EXTS,
     VOICE_LABELS,
+    VOICE_MODE_OPTIONS,
     VOXCPM2_GENRE_PRESETS,
     WORKSPACE_DIR,
     create_project,
@@ -1297,6 +1298,17 @@ def main_page() -> None:
                         save_settings(ctrl.settings),
                     ),
                 ).props("dark outlined dense").classes("w-44")
+
+                voice_mode_sel = ui.select(
+                    options=VOICE_MODE_OPTIONS,
+                    value=ctrl.settings.edge_voice_mode,
+                    label="Edge-TTS Voice",
+                    on_change=lambda e: (
+                        setattr(ctrl.settings, "edge_voice_mode", e.value),
+                        save_settings(ctrl.settings),
+                        ui.notify(f"Edge-TTS voice mode: {VOICE_MODE_OPTIONS.get(e.value, e.value)}", type="info"),
+                    ),
+                ).props("dark outlined dense").classes("w-60")
 
                 ui.button(
                     "Models & Hardware",
