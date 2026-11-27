@@ -33,8 +33,10 @@ from config import (
     VOXCPM2_GENRE_PRESETS,
     WORKSPACE_DIR,
     create_project,
+    delete_workspace_project,
     ensure_base_dirs,
     format_timestamp_short,
+    list_workspace_projects,
     load_project,
     load_settings,
     parse_timestamp_str,
@@ -211,11 +213,7 @@ class StudioController:
         """Load most recent workspace project if one exists (never downloads models)."""
         if not WORKSPACE_DIR.is_dir():
             return
-        candidates = sorted(
-            (p for p in WORKSPACE_DIR.iterdir() if p.is_dir() and (p / "project.json").is_file()),
-            key=lambda p: (p / "project.json").stat().st_mtime,
-            reverse=True,
-        )
+        candidates = list_workspace_projects()
         if candidates:
             try:
                 self.open_project_dir(candidates[0])
@@ -228,6 +226,15 @@ class StudioController:
         self.current_page = 1
         self.playhead_sec = 0.0
         self._refresh_waveform_peaks()
+
+    def close_project(self) -> None:
+        """Unload the current project from the editor (files on disk are untouched)."""
+        self.project = None
+        self.selected_seg_id = None
+        self.current_page = 1
+        self.playhead_sec = 0.0
+        self.vocals_peaks = []
+        self.sfx_peaks = []
 
     def _refresh_waveform_peaks(self) -> None:
         self.vocals_peaks = []
@@ -761,26 +768,80 @@ def main_page() -> None:
             on_upload=_handle_video_upload,
         ).props("dark accept='.mp4,.mkv,.mov,.avi,.webm'").classes("w-full")
 
-        # Recent Workspace Projects
+        # Recent Workspace Projects (open / delete / clear history)
         recent_container = ui.column().classes("w-full mt-3 gap-1")
+
+        pending_delete: list[Path] = []
+        confirm_dialog = ui.dialog()
+        with confirm_dialog, ui.card().classes("bg-[#1D1D21] border border-[#2A2A30] p-5").style("width: min(460px, 92vw);"):
+            ui.label("Delete Workspace Project(s)").classes("text-base font-bold text-red-400")
+            confirm_lbl = ui.label("").classes("text-xs text-gray-200 mt-1")
+            ui.label("This permanently removes the project folder(s) with all audio, subtitles and exports from disk. This cannot be undone.").classes(
+                "text-[11px] text-gray-400 mt-1"
+            )
+
+            def _confirm_delete():
+                targets = list(pending_delete)
+                pending_delete.clear()
+                confirm_dialog.close()
+                current_id = ctrl.project.project_id if ctrl.project else None
+                deleted, errors = 0, []
+                for d in targets:
+                    try:
+                        delete_workspace_project(d)
+                        deleted += 1
+                    except Exception as exc:
+                        errors.append(f"{d.name}: {exc}")
+                if current_id and current_id in {d.name for d in targets}:
+                    ctrl.close_project()
+                    refresh_all_views()
+                    ui.notify("Current project was deleted and closed.", type="warning")
+                _render_recent()
+                if errors:
+                    ui.notify(f"Deleted {deleted} project(s). Errors: " + "; ".join(errors[:3]), type="warning")
+                elif deleted:
+                    ui.notify(f"Deleted {deleted} project(s) from workspace.", type="positive")
+
+            with ui.row().classes("w-full justify-end gap-2 mt-4"):
+                ui.button("Cancel", on_click=lambda: (pending_delete.clear(), confirm_dialog.close())).props("flat color=grey")
+                ui.button("Delete Permanently", icon="delete_forever", on_click=_confirm_delete).props("color=negative")
+
+        def _dir_size_bytes(pdir: Path) -> int:
+            try:
+                return sum(f.stat().st_size for f in pdir.rglob("*") if f.is_file())
+            except Exception:
+                return 0
 
         def _render_recent():
             recent_container.clear()
             with recent_container:
-                projects = sorted(
-                    (p for p in WORKSPACE_DIR.iterdir() if p.is_dir() and (p / "project.json").is_file()),
-                    key=lambda p: (p / "project.json").stat().st_mtime,
-                    reverse=True,
-                )[:6]
+                projects = list_workspace_projects()[:6]
                 if projects:
-                    ui.label("Recent Workspace Projects").classes("text-xs font-semibold text-gray-400 mt-1")
+                    with ui.row().classes("w-full items-center justify-between mt-1"):
+                        ui.label("Recent Workspace Projects").classes("text-xs font-semibold text-gray-400")
+
+                        def _ask_clear_all():
+                            all_dirs = list_workspace_projects()  # everything on disk, not just the 6 shown
+                            if not all_dirs:
+                                ui.notify("Workspace history is already empty.", type="info")
+                                return
+                            pending_delete.clear()
+                            pending_delete.extend(all_dirs)
+                            total_mb = sum(_dir_size_bytes(d) for d in all_dirs) / (1024 * 1024)
+                            confirm_lbl.text = f"Delete ALL {len(all_dirs)} workspace project(s) (~{total_mb:.1f} MB)?"
+                            confirm_dialog.open()
+
+                        ui.button("Clear All", icon="delete_sweep", on_click=_ask_clear_all).props("flat dense color=red size=sm")
                 for pdir in projects:
                     try:
                         pinfo = json.loads((pdir / "project.json").read_text(encoding="utf-8"))
                         vname = pinfo.get("video_name", pdir.name)
                         segs = len(pinfo.get("segments", []))
+                        is_current = bool(ctrl.project and ctrl.project.project_id == pdir.name)
                         with ui.row().classes("w-full items-center justify-between bg-[#1D1D21] px-2 py-1 rounded border border-[#2A2A30]"):
-                            ui.label(f"{vname} ({segs} lines)").classes("text-xs text-gray-200 truncate max-w-[360px]")
+                            ui.label(f"{vname} ({segs} lines){'  •  current' if is_current else ''}").classes(
+                                "text-xs truncate max-w-[300px] " + ("text-[#00E5FF]" if is_current else "text-gray-200")
+                            )
 
                             def _open_recent(d=pdir):
                                 ctrl.open_project_dir(d)
@@ -788,7 +849,15 @@ def main_page() -> None:
                                 refresh_all_views()
                                 ui.notify(f"Loaded workspace {d.name}", type="positive")
 
-                            ui.button("Open", on_click=_open_recent).props("flat dense color=cyan size=sm")
+                            def _ask_delete(d=pdir, name=vname):
+                                pending_delete.clear()
+                                pending_delete.append(d)
+                                confirm_lbl.text = f"Delete '{name}' ({_dir_size_bytes(d) / (1024 * 1024):.1f} MB)?"
+                                confirm_dialog.open()
+
+                            with ui.row().classes("items-center gap-0.5"):
+                                ui.button("Open", on_click=_open_recent).props("flat dense color=cyan size=sm")
+                                ui.button(icon="delete", on_click=_ask_delete).props("flat dense color=red size=sm")
                     except Exception:
                         pass
 
@@ -1752,9 +1821,13 @@ def main_page() -> None:
                         ui.icon("terminal").classes("text-[#00E5FF]").style("font-size:14px")
                         ui.label("Console Log").classes("text-xs font-bold text-gray-300")
                         console_count_lbl = ui.label("0 lines").classes("text-[10px] font-mono text-gray-500")
-                    ui.button("Clear", icon="clear_all", on_click=lambda: _clear_console()).props(
-                        "flat dense size=sm color=grey"
-                    )
+                    with ui.row().classes("items-center gap-1"):
+                        ui.button("Copy", icon="content_copy", on_click=lambda: _copy_console()).props(
+                            "flat dense size=sm color=grey"
+                        )
+                        ui.button("Clear", icon="clear_all", on_click=lambda: _clear_console()).props(
+                            "flat dense size=sm color=grey"
+                        )
                 console_log = ui.log(max_lines=500).classes(
                     "w-full h-28 text-[11px] leading-tight font-mono bg-[#0B0B0D] text-gray-300 "
                     "border border-[#2A2A30] rounded px-2 py-1"
@@ -1769,6 +1842,29 @@ def main_page() -> None:
                 ctrl.console_sent_seq = ctrl.console_seq
                 n = len(ctrl.console_lines)
                 console_count_lbl.text = f"{n} line" if n == 1 else f"{n} lines"
+
+            def _copy_console() -> None:
+                lines = [line for _, line in ctrl.console_lines]
+                if not lines:
+                    ui.notify("Console log is empty.", type="info")
+                    return
+                js = f"""(() => {{
+                    const text = {json.dumps(chr(10).join(lines))};
+                    if (navigator.clipboard && window.isSecureContext) {{
+                        navigator.clipboard.writeText(text);
+                    }} else {{
+                        const ta = document.createElement('textarea');
+                        ta.value = text;
+                        ta.style.position = 'fixed';
+                        ta.style.opacity = '0';
+                        document.body.appendChild(ta);
+                        ta.select();
+                        document.execCommand('copy');
+                        ta.remove();
+                    }}
+                }})()"""
+                ui.run_javascript(js)
+                ui.notify(f"Copied {len(lines)} console line(s) to clipboard.", type="positive")
 
             def _clear_console() -> None:
                 ctrl.console_lines.clear()

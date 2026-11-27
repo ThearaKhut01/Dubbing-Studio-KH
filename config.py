@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import time
 from typing import Any, Optional
 import uuid
@@ -37,7 +38,7 @@ VOICE_LABELS = {
 }
 
 VOICE_MODE_OPTIONS = {
-    "auto": "Auto Detect (Male / Female)",
+    "auto": "Auto Detect",
     "male": "Piseth (Male) only",
     "female": "Sreymom (Female) only",
 }
@@ -438,6 +439,32 @@ def load_project(project_dir: str | Path) -> ProjectState:
     json_path = p if p.name == "project.json" else p / "project.json"
     data = json.loads(json_path.read_text(encoding="utf-8"))
     return ProjectState.from_dict(data)
+
+
+def list_workspace_projects() -> list[Path]:
+    """Return all workspace project folders (newest first by project.json mtime)."""
+    if not WORKSPACE_DIR.is_dir():
+        return []
+    return sorted(
+        (p for p in WORKSPACE_DIR.iterdir() if p.is_dir() and (p / "project.json").is_file()),
+        key=lambda p: (p / "project.json").stat().st_mtime,
+        reverse=True,
+    )
+
+
+def delete_workspace_project(project_dir: str | Path) -> None:
+    """Permanently remove a project folder (audio, segments, exports) from the workspace.
+
+    Refuses to delete anything that is not a project folder directly inside WORKSPACE_DIR.
+    """
+    p = Path(project_dir).resolve()
+    if p.parent != WORKSPACE_DIR.resolve():
+        raise ValueError(f"Refusing to delete a folder outside the workspace: {p}")
+    if not p.is_dir():
+        raise FileNotFoundError(f"Project folder not found: {p}")
+    if not (p / "project.json").is_file():
+        raise ValueError(f"Not a project folder (missing project.json): {p.name}")
+    shutil.rmtree(p)
 
 
 def format_timestamp_srt(seconds: float) -> str:
