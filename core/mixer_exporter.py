@@ -16,6 +16,7 @@ from config import (
     EXPORTS_DIR,
     ProjectState,
     Segment,
+    format_timestamp_srt,
     resolve_khmer_font_path,
 )
 from core.transcriber import segments_to_srt_text
@@ -115,6 +116,7 @@ def build_dubbed_mix_wav(
     out_wav_path: Optional[Path] = None,
     progress_cb: ProgressCallback = None,
     cancel_event: Optional[threading.Event] = None,
+    background_gain_db: Optional[float] = None,
 ) -> Path:
     """Stream-mix Khmer dubbed clips + ducked no_vocals.wav into dubbed_mix.wav with flat RAM usage.
 
@@ -184,7 +186,7 @@ def build_dubbed_mix_wav(
             max_end_f = total_frames
         active_clips.append((start_f, max_end_f, clip_path))
 
-    sfx_gain = db_to_linear(project.sfx_volume_db)
+    sfx_gain = db_to_linear(background_gain_db if background_gain_db is not None else project.sfx_volume_db)
     duck_gain = db_to_linear(project.ducking_db)
     clip_cache = _BoundedClipCache(max_items=8)
     num_chunks = max(1, math.ceil(total_frames / chunk_frames))
@@ -300,12 +302,38 @@ def export_project_srt(
     project: ProjectState,
     out_srt_path: Optional[Path] = None,
     use_khmer: bool = True,
+    style: Any = None,
 ) -> Path:
-    """Export project segments as UTF-8 .srt file."""
+    """Export project segments as UTF-8 .srt file.
+
+    When a SubtitleStyle is given, Khmer text is wrapped with the style's
+    max-chars/line and max-lines rules so burned subtitles match the preview.
+    """
     EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
     stem = Path(project.video_name or project.project_id).stem
     target = out_srt_path or (EXPORTS_DIR / f"{stem}_kh.srt")
     target.parent.mkdir(parents=True, exist_ok=True)
+
+    if style is not None and use_khmer:
+        from core.subtitle_studio import wrap_subtitle_lines
+
+        entries: list[str] = []
+        idx = 1
+        for seg in sorted(project.segments, key=lambda s: (s.start, s.id)):
+            text = (seg.khmer_text or "").strip()
+            if not text:
+                continue
+            lines = wrap_subtitle_lines(text, style)
+            if not lines:
+                continue
+            start_ts = format_timestamp_srt(seg.start)
+            end_ts = format_timestamp_srt(max(seg.start + 0.2, seg.end))
+            entries.append(f"{idx}\n{start_ts} --> {end_ts}\n" + "\n".join(lines))
+            idx += 1
+        content = "\n\n".join(entries) + ("\n" if entries else "")
+        target.write_text(content, encoding="utf-8")
+        return target
+
     content = segments_to_srt_text(project.segments, use_khmer=use_khmer)
     target.write_text(content, encoding="utf-8")
     return target
@@ -326,97 +354,128 @@ def export_project_mp4(
     burn_subtitles: Optional[bool] = None,
     progress_cb: ProgressCallback = None,
     cancel_event: Optional[threading.Event] = None,
+    export_cfg: Optional[dict] = None,
+    masks: Optional[list] = None,
+    transform: Optional[dict] = None,
+    studio: Optional[dict] = None,
 ) -> Path:
-    """Mix dubbed Khmer audio + ducked SFX and mux onto video (copy video or burn Khmer subs)."""
+    """Mix dubbed Khmer audio + optional studio edits (masks/transform/style) and export.
+
+    With no studio settings passed the legacy fast path is used (video copy or
+    simple burn), preserving the original behavior for batch jobs.
+    """
     EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
     stem = Path(project.video_name or project.project_id).stem
-    target_mp4 = out_mp4_path or (EXPORTS_DIR / f"{stem}_kh_dubbed.mp4")
+
+    from core.video_edit import MaskRegion, TransformSettings, ExportSettings, build_export_cmd
+    from core.subtitle_studio import SubtitleStyleManager, ass_force_style
+
+    e_cfg = ExportSettings.from_dict(export_cfg if export_cfg is not None else getattr(project, "export_cfg", None) or {})
+    mask_objs = [MaskRegion.from_dict(m) for m in (masks if masks is not None else getattr(project, "masks", []) or [])]
+    t_obj = TransformSettings.from_dict(transform if transform is not None else getattr(project, "transform", None) or {})
+    studio = studio if studio is not None else getattr(project, "studio", None) or {}
+    style = SubtitleStyleManager(studio).active()
+
+    do_burn = project.burn_subtitles if burn_subtitles is None else bool(burn_subtitles)
+    editing = bool(mask_objs) or not t_obj.is_identity or e_cfg.resolution != "original" or e_cfg.aspect != "original" or e_cfg.fps
+
+    ext = e_cfg.container if e_cfg.container in ("mp4", "mkv", "mov", "webm") else "mp4"
+    target_mp4 = out_mp4_path or (EXPORTS_DIR / f"{stem}_kh_dubbed.{ext}")
     target_mp4.parent.mkdir(parents=True, exist_ok=True)
 
     if progress_cb:
-        progress_cb("Building streaming Khmer + ducked SFX mix...", 0.1)
+        progress_cb("Building streaming Khmer + ducked SFX mix...", 0.05)
 
-    mix_wav = build_dubbed_mix_wav(
-        project,
-        progress_cb=lambda msg, p: progress_cb(msg, 0.1 + p * 0.5) if progress_cb else None,
-        cancel_event=cancel_event,
-    )
+    # Audio mode: dubbed mix (music+dub), dub-only, or untouched original audio.
+    if e_cfg.audio_mode == "original" and project.extracted_audio_path and Path(project.extracted_audio_path).is_file():
+        audio_source: Path = Path(project.extracted_audio_path)
+    elif e_cfg.audio_mode == "dub_only":
+        audio_source = build_dubbed_mix_wav(
+            project,
+            progress_cb=lambda msg, p: progress_cb(msg, 0.05 + p * 0.45) if progress_cb else None,
+            cancel_event=cancel_event,
+            background_gain_db=-120.0,
+        )
+    else:
+        audio_source = build_dubbed_mix_wav(
+            project,
+            progress_cb=lambda msg, p: progress_cb(msg, 0.05 + p * 0.45) if progress_cb else None,
+            cancel_event=cancel_event,
+        )
 
     if cancel_event and cancel_event.is_set():
         raise InterruptedError("Export cancelled by user.")
 
-    do_burn = project.burn_subtitles if burn_subtitles is None else bool(burn_subtitles)
+    # Probe source dimensions for the filter graph
+    from core.audio_separator import probe_media_info
+    media = probe_media_info(project.video_path)
+    src_w = int(media.get("width") or 1920)
+    src_h = int(media.get("height") or 1080)
+    duration = float(media.get("duration") or project.duration or 0.0)
 
-    if not do_burn:
+    if not do_burn and not editing:
         if progress_cb:
-            progress_cb("Muxing dubbed audio onto original video (-c:v copy -c:a aac -b:a 192k)...", 0.7)
+            progress_cb("Muxing dubbed audio onto original video (-c:v copy)...", 0.7)
         cmd = [
-            "ffmpeg",
-            "-y",
-            "-i",
-            str(project.video_path),
-            "-i",
-            str(mix_wav),
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0",
-            "-c:v",
-            "copy",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
+            "ffmpeg", "-y",
+            "-i", str(project.video_path),
+            "-i", str(audio_source),
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "copy",
+            "-c:a", "aac", "-b:a", "192k",
             "-shortest",
             str(target_mp4),
         ]
-    else:
-        srt_path = export_project_srt(project, project.project_dir / "burn_subs.srt", use_khmer=True)
+        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if res.returncode != 0 or not target_mp4.is_file():
+            raise RuntimeError(f"FFmpeg MP4 export failed:\n{res.stderr.strip()}")
+        if progress_cb:
+            progress_cb(f"Exported MP4: {target_mp4.name}", 1.0)
+        return target_mp4
+
+    # Studio pipeline: build the full filter graph.
+    subtitles_filter: Optional[str] = None
+    if do_burn:
+        srt_path = export_project_srt(project, project.project_dir / "burn_subs.srt", use_khmer=True, style=style)
         font_path = resolve_khmer_font_path()
         esc_srt = _escape_ffmpeg_filter_path(srt_path)
+        force_style = ass_force_style(style, video_h=src_h)
         if font_path:
             esc_fonts_dir = _escape_ffmpeg_filter_path(font_path.parent)
-            font_name = font_path.stem.replace("-", " ")
-            sub_filter = (
-                f"subtitles='{esc_srt}':fontsdir='{esc_fonts_dir}':"
-                f"force_style='FontName={font_name},FontSize=22,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2,Shadow=1'"
-            )
+            subtitles_filter = f"subtitles='{esc_srt}':fontsdir='{esc_fonts_dir}':force_style='{force_style}'"
         else:
-            sub_filter = f"subtitles='{esc_srt}'"
+            subtitles_filter = f"subtitles='{esc_srt}':force_style='{force_style}'"
 
-        if progress_cb:
-            progress_cb("Encoding MP4 with burned-in Khmer subtitles...", 0.7)
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-i",
-            str(project.video_path),
-            "-i",
-            str(mix_wav),
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0",
-            "-vf",
-            sub_filter,
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "19",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
-            "-shortest",
-            str(target_mp4),
-        ]
+    cmd, est_mb = build_export_cmd(
+        str(project.video_path), str(audio_source), str(target_mp4),
+        mask_objs, t_obj, e_cfg, src_w, src_h, duration,
+        subtitles_filter=subtitles_filter,
+    )
+
+    if progress_cb:
+        progress_cb(f"Rendering studio export (~{est_mb:.0f} MB est.): {target_mp4.name}", 0.7)
 
     res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if (res.returncode != 0 or not target_mp4.is_file()) and "h264_nvenc" in cmd:
+        # Graceful fallback: no usable NVENC -> software encode.
+        if progress_cb:
+            progress_cb("NVENC unavailable - falling back to software x264...", 0.75)
+        fallback_cfg = replace_export_cfg_codec(e_cfg)
+        cmd, _ = build_export_cmd(
+            str(project.video_path), str(audio_source), str(target_mp4),
+            mask_objs, t_obj, fallback_cfg, src_w, src_h, duration,
+            subtitles_filter=subtitles_filter,
+        )
+        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+
     if res.returncode != 0 or not target_mp4.is_file():
         raise RuntimeError(f"FFmpeg MP4 export failed:\n{res.stderr.strip()}")
 
     if progress_cb:
         progress_cb(f"Exported MP4: {target_mp4.name}", 1.0)
     return target_mp4
+
+
+def replace_export_cfg_codec(e_cfg: "ExportSettings") -> "ExportSettings":
+    """Return a copy of the export config with software encoding (NVENC fallback)."""
+    return ExportSettings.from_dict({**e_cfg.to_dict(), "vcodec": "libx264", "hw_accel": False})

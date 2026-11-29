@@ -45,6 +45,15 @@ from config import (
     save_settings,
 )
 from core.gemini_pool import get_pool
+from core.subtitle_studio import FONT_CHOICES, SubtitleStyleManager, studio_dict_for_project
+from core.video_edit import (
+    ACODEC_BY_CONTAINER,
+    ASPECT_PRESETS,
+    FPS_CHOICES,
+    QUALITY_PRESETS,
+    RESOLUTION_PRESETS,
+    VCODEC_CHOICES,
+)
 from core.audio_separator import (
     compute_waveform_peaks,
     probe_media_info,
@@ -201,6 +210,58 @@ class StudioController:
         self.console_sent_seq: int = 0
         self._console_progress_mark: float = -1.0
 
+        # Subtitle/Video Studio state
+        self.studio_editing: bool = False
+        self.undo_stack: list[list[dict]] = []
+        self.redo_stack: list[list[dict]] = []
+
+    # ------------------------------------------------------------------
+    # Studio undo/redo (segment timing/text snapshots)
+    # ------------------------------------------------------------------
+    def push_undo(self) -> None:
+        if not self.project:
+            return
+        self.undo_stack.append(
+            [{"id": s.id, "start": s.start, "end": s.end, "khmer_text": s.khmer_text} for s in self.project.segments]
+        )
+        if len(self.undo_stack) > 60:
+            self.undo_stack.pop(0)
+        self.redo_stack.clear()
+
+    def undo(self) -> bool:
+        if not self.undo_stack or not self.project:
+            return False
+        self.redo_stack.append(
+            [{"id": s.id, "start": s.start, "end": s.end, "khmer_text": s.khmer_text} for s in self.project.segments]
+        )
+        self._restore_segments(self.undo_stack.pop())
+        return True
+
+    def redo(self) -> bool:
+        if not self.redo_stack or not self.project:
+            return False
+        self.undo_stack.append(
+            [{"id": s.id, "start": s.start, "end": s.end, "khmer_text": s.khmer_text} for s in self.project.segments]
+        )
+        self._restore_segments(self.redo_stack.pop())
+        return True
+
+    def _restore_segments(self, snapshot: list[dict]) -> None:
+        if not self.project:
+            return
+        by_id = {s.id: s for s in self.project.segments}
+        for entry in snapshot:
+            seg = by_id.get(int(entry["id"]))
+            if seg:
+                seg.start = float(entry["start"])
+                seg.end = float(entry["end"])
+                seg.khmer_text = str(entry["khmer_text"])
+        save_project(self.project)
+        self.selected_seg_id = self.project.segments[0].id if self.project.segments else None
+        cb = self.render_callbacks.get("render_all")
+        if cb:
+            cb()
+
     def log_console(self, message: str, level: str = "info") -> None:
         """Append a timestamped line to the in-app console buffer."""
         msg = " ".join(str(message).split())
@@ -349,7 +410,7 @@ class StudioController:
         return True
 
 
-HEAD_HTML = """
+HEAD_HTML = r"""
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+Khmer:wght@400;600;700&display=swap" rel="stylesheet">
@@ -577,6 +638,51 @@ HEAD_HTML = """
   .tl-resize-handle:hover { background: rgba(0,229,255,0.45); }
   .tl-resize-handle.left { left: 0; border-radius: 4px 0 0 4px; }
   .tl-resize-handle.right { right: 0; border-radius: 0 4px 4px 0; }
+  /* ---- Subtitle & Video Studio preview overlays ---- */
+  .studio-mask {
+    position: absolute;
+    box-sizing: border-box;
+    pointer-events: auto;
+  }
+  .studio-mask.editable {
+    border: 2px dashed rgba(0, 229, 255, 0.75);
+    cursor: move;
+  }
+  .studio-mask.editable.selected {
+    border: 2px solid #FFD400;
+    box-shadow: 0 0 10px rgba(255, 212, 0, 0.5);
+  }
+  .studio-mask-label {
+    position: absolute;
+    top: 2px;
+    left: 4px;
+    font: 10px ui-monospace, monospace;
+    color: #00E5FF;
+    background: rgba(0, 0, 0, 0.55);
+    padding: 1px 4px;
+    border-radius: 3px;
+    pointer-events: none;
+    white-space: nowrap;
+  }
+  .studio-mask-handle {
+    position: absolute;
+    width: 10px;
+    height: 10px;
+    background: #00E5FF;
+    border: 1px solid #FFFFFF;
+    border-radius: 2px;
+    z-index: 5;
+  }
+  .studio-mask-handle.nw { left: -5px; top: -5px; cursor: nwse-resize; }
+  .studio-mask-handle.ne { right: -5px; top: -5px; cursor: nesw-resize; }
+  .studio-mask-handle.sw { left: -5px; bottom: -5px; cursor: nesw-resize; }
+  .studio-mask-handle.se { right: -5px; bottom: -5px; cursor: nwse-resize; }
+  .studio-mosaic-canvas {
+    width: 100%;
+    height: 100%;
+    image-rendering: pixelated;
+    display: block;
+  }
 </style>
 <script>
 window.DubStudioNLE = {
@@ -774,7 +880,7 @@ window.DubStudioNLE = {
       const origEnd = clip.end;
       const dur = origEnd - origStart;
       this.selectedId = clip.id;
-      window.dispatchEvent(new CustomEvent('nle-select-clip', { detail: { id: clip.id, seek: origStart } }));
+      window.emitEvent('nle-select-clip', { id: clip.id, seek: origStart });
 
       const onMove = (me) => {
         const dt = (me.clientX - startX) / this.pxPerSec;
@@ -793,9 +899,7 @@ window.DubStudioNLE = {
       const onUp = () => {
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onUp);
-        window.dispatchEvent(new CustomEvent('nle-move-clip', {
-          detail: { id: clip.id, start: Number(clip.start.toFixed(3)), end: Number(clip.end.toFixed(3)) }
-        }));
+        window.emitEvent('nle-move-clip', { id: clip.id, start: Number(clip.start.toFixed(3)), end: Number(clip.end.toFixed(3)) });
       };
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
@@ -850,7 +954,7 @@ window.DubStudioNLE = {
         const x = e.clientX - rect.left;
         const t = Math.max(0, x / this.pxPerSec);
         this.seekVideo(t);
-        window.dispatchEvent(new CustomEvent('nle-seek', { detail: { time: t } }));
+        window.emitEvent('nle-seek', { time: t });
       };
       ruler.addEventListener('pointerdown', (e) => {
         scrubbing = true;
@@ -861,6 +965,359 @@ window.DubStudioNLE = {
     }
   }
 };
+
+// ===================== Subtitle & Video Studio engine =====================
+
+// ===================== Keyboard shortcuts (Studio timeline) =====================
+if (!window.__studioKeysBound) {
+  window.__studioKeysBound = true;
+  window.addEventListener('keydown', (e) => {
+    const tag = (e.target && e.target.tagName) || '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || (e.target && e.target.isContentEditable)) return;
+    let handled = true;
+    if (e.code === 'Space') window.emitEvent('nle-key-toggle-play');
+    else if (e.key === 'ArrowLeft') window.emitEvent('nle-key-seek', { delta: e.shiftKey ? -1 : -0.1 });
+    else if (e.key === 'ArrowRight') window.emitEvent('nle-key-seek', { delta: e.shiftKey ? 1 : 0.1 });
+    else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z') window.emitEvent('nle-undo');
+    else if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'y' || (e.shiftKey && e.key.toLowerCase() === 'z'))) window.emitEvent('nle-redo');
+    else if (e.key.toLowerCase() === 's') window.emitEvent('nle-split-clip');
+    else if (e.key.toLowerCase() === 'm') window.emitEvent('nle-merge-selected');
+    else handled = false;
+    if (handled) { e.preventDefault(); e.stopPropagation(); }
+  });
+}
+// ===================== Subtitle & Video Studio engine =====================
+window.DubStudioStudio = {
+  state: { studio: null, style: null, masks: [], transform: null, segments: [], editing: false },
+  video: null,
+  contentRect: { x: 0, y: 0, w: 0, h: 0 },
+  raf: null,
+  selectedMaskId: null,
+
+  bind() {
+    const v = document.getElementById('nle-video');
+    if (!v || this.video === v) return;
+    this.video = v;
+    v.addEventListener('timeupdate', () => this.renderSubtitles());
+    v.addEventListener('seeked', () => { this.renderSubtitles(); this.drawMosaicOnce(); });
+    v.addEventListener('loadedmetadata', () => { this.renderMasks(); this.renderSubtitles(); });
+    v.addEventListener('play', () => this._startRaf());
+    v.addEventListener('pause', () => { this._stopRaf(); this.drawMosaicOnce(); });
+    this._startRaf();
+  },
+
+  apply(state) {
+    if (state.studio !== undefined) this.state.studio = state.studio;
+    if (state.style !== undefined) this.state.style = state.style;
+    if (state.masks !== undefined) this.state.masks = state.masks;
+    if (state.transform !== undefined) this.state.transform = state.transform;
+    if (state.segments !== undefined) this.state.segments = state.segments;
+    if (state.editing !== undefined) this.state.editing = state.editing;
+    this.bind();
+    this.applyTransform();
+    this.renderMasks();
+    this.renderSubtitles();
+    this.drawMosaicOnce();
+  },
+
+  _contentRect() {
+    const v = this.video;
+    const stage = v ? v.parentElement : null;
+    if (!v || !stage) return this.contentRect;
+    const sw = stage.clientWidth, sh = stage.clientHeight;
+    const vw = v.videoWidth || 16, vh = v.videoHeight || 9;
+    const scale = Math.min(sw / vw, sh / vh);
+    const w = vw * scale, h = vh * scale;
+    this.contentRect = { x: (sw - w) / 2, y: (sh - h) / 2, w: w, h: h };
+    return this.contentRect;
+  },
+
+  applyTransform() {
+    const t = this.state.transform || {};
+    const v = this.video;
+    const stage = v ? v.parentElement : null;
+    if (!v || !stage) return;
+    const parts = [];
+    if (t.flip_h) parts.push('scaleX(-1)');
+    if (t.flip_v) parts.push('scaleY(-1)');
+    const rot = (t.quarter_turns || 0) * 90 + (t.rotate_deg || 0);
+    if (rot) parts.push('rotate(' + rot + 'deg)');
+    if ((t.zoom || 1) > 1.001) parts.push('scale(' + (t.zoom || 1) + ')');
+    if (t.pos_x || t.pos_y) parts.push('translate(' + (t.pos_x || 0) + '%,' + (t.pos_y || 0) + '%)');
+    v.style.transform = parts.join(' ') || 'none';
+    const cx = (t.crop_x || 0) * 100, cy = (t.crop_y || 0) * 100;
+    const cw = (t.crop_w === undefined ? 1 : t.crop_w) * 100, ch = (t.crop_h === undefined ? 1 : t.crop_h) * 100;
+    v.style.clipPath = (cw < 99.9 || ch < 99.9 || cx > 0.01 || cy > 0.01)
+      ? 'inset(' + cy + '% ' + Math.max(0, 100 - cx - cw) + '% ' + Math.max(0, 100 - cy - ch) + '% ' + cx + '%)'
+      : 'none';
+    stage.style.overflow = 'hidden';
+  },
+
+  _hexA(hex, op) {
+    hex = (hex || '#000000').replace('#', '');
+    if (hex.length !== 6) hex = '000000';
+    const r = parseInt(hex.slice(0, 2), 16), g = parseInt(hex.slice(2, 4), 16), b = parseInt(hex.slice(4, 6), 16);
+    return 'rgba(' + r + ',' + g + ',' + b + ',' + Math.max(0, Math.min(1, op === undefined ? 1 : op)) + ')';
+  },
+
+  wrap(text, style) {
+    const manual = (text || '').split('\n').map(s => s.trim()).filter(Boolean);
+    let lines = manual.slice();
+    if (style.auto_wrap !== false && (style.max_chars_per_line || 42) > 4) {
+      const wrapped = [];
+      const mx = style.max_chars_per_line || 42;
+      for (const para of manual) {
+        const words = para.split(/\s+/).filter(Boolean);
+        if (!words.length) continue;
+        let line = words[0];
+        for (let i = 1; i < words.length; i++) {
+          if ((line + ' ' + words[i]).length <= mx) line += ' ' + words[i];
+          else { wrapped.push(line); line = words[i]; }
+        }
+        wrapped.push(line);
+      }
+      lines = wrapped;
+    }
+    const ml = style.max_lines || 0;
+    if (ml > 0 && lines.length > ml) {
+      const tail = lines.slice(ml - 1).join(' ');
+      lines = lines.slice(0, ml - 1).concat([tail]);
+      const re = [];
+      for (const para of lines) {
+        const words = para.split(/\s+/).filter(Boolean);
+        let line = '';
+        for (const w of words) {
+          const cand = line ? line + ' ' + w : w;
+          if (cand.length <= Math.max(8, style.max_chars_per_line || 42) || !line) line = cand;
+          else { re.push(line); line = w; }
+        }
+        if (line) re.push(line);
+      }
+      lines = re.slice(0, ml);
+    }
+    return lines;
+  },
+
+  renderSubtitles() {
+    const layer = document.getElementById('nle-sub-layer');
+    if (!layer) return;
+    const rect = this._contentRect();
+    layer.style.left = rect.x + 'px';
+    layer.style.top = rect.y + 'px';
+    layer.style.width = rect.w + 'px';
+    layer.style.height = rect.h + 'px';
+
+    const st = this.state;
+    const style = st.style || null;
+    const now = this.video ? this.video.currentTime : 0;
+    const seg = (st.segments || []).find(s => now >= s.start && now <= s.end);
+    layer.innerHTML = '';
+    if (!seg || !seg.khmer || !style || !style.name) return;
+
+    const scale = Math.max(0.2, rect.h / 1080);
+    const fs = Math.max(9, (style.font_size || 42) * scale);
+    const box = document.createElement('div');
+    box.style.position = 'absolute';
+    box.style.fontFamily = "'" + (style.font_family || 'Noto Sans Khmer') + "', 'Noto Sans Khmer', sans-serif";
+    box.style.fontSize = fs + 'px';
+    box.style.fontWeight = style.bold ? '700' : '400';
+    box.style.fontStyle = style.italic ? 'italic' : 'normal';
+    box.style.textDecoration = style.underline ? 'underline' : 'none';
+    box.style.color = this._hexA(style.text_color || '#FFFFFF', style.text_opacity === undefined ? 1 : style.text_opacity);
+    const ol = style.outline_thickness || 0;
+    if (ol > 0) box.style.webkitTextStroke = (ol * scale) + 'px ' + (style.outline_color || '#000000');
+    const sh = style.shadow_strength || 0;
+    if (sh > 0) box.style.textShadow = '0px ' + (sh * scale) + 'px ' + (sh * scale) + 'px ' + (style.shadow_color || '#000000');
+    box.style.letterSpacing = ((style.char_spacing || 0) * scale) + 'px';
+    box.style.lineHeight = style.line_spacing || 1.15;
+    box.style.whiteSpace = 'pre-wrap';
+
+    if ((style.border_style === 3 || (style.back_opacity || 0) > 0.05)) {
+      box.style.background = this._hexA(style.back_color || '#000000', style.back_opacity || 0);
+      box.style.padding = (0.18 * fs) + 'px ' + (0.42 * fs) + 'px';
+      box.style.borderRadius = '6px';
+    }
+
+    const mh = (style.margin_h || 5) / 100 * rect.w;
+    const mv = (style.margin_v || 5) / 100 * rect.h;
+    box.style.left = mh + 'px';
+    box.style.right = mh + 'px';
+    box.style.textAlign = style.align_h || 'center';
+
+    const lines = this.wrap(seg.khmer, style);
+    const block = document.createElement('div');
+    if (style.karaoke) {
+      const words = lines.join('\n').split(/\s+/);
+      const prog = Math.max(0, Math.min(1, (now - seg.start) / Math.max(0.2, seg.end - seg.start)));
+      const nOn = Math.round(prog * words.length);
+      box.style.whiteSpace = 'pre-wrap';
+      const hlColor = '#FFD400';
+      words.forEach((w, i) => {
+        const sp = document.createElement('span');
+        sp.textContent = w;
+        if (i < nOn) { sp.style.color = hlColor; sp.style.textShadow = '0 0 6px rgba(255,212,0,0.85)'; }
+        block.appendChild(sp);
+        if (i < words.length - 1) block.appendChild(document.createTextNode(' '));
+      });
+      box.style.color = box.style.color; // base color stays; highlight overrides
+    } else {
+      block.textContent = lines.join('\n');
+    }
+    box.appendChild(block);
+
+    const pv = style.position_v || 'bottom';
+    if (pv === 'top') box.style.top = mv + 'px';
+    else if (pv === 'middle') { box.style.top = '50%'; box.style.transform = 'translateY(-50%)'; }
+    else box.style.bottom = mv + 'px';
+
+    layer.appendChild(box);
+  },
+
+  renderMasks() {
+    const layer = document.getElementById('nle-mask-layer');
+    if (!layer) return;
+    const rect = this._contentRect();
+    layer.style.left = rect.x + 'px';
+    layer.style.top = rect.y + 'px';
+    layer.style.width = rect.w + 'px';
+    layer.style.height = rect.h + 'px';
+    layer.style.pointerEvents = this.state.editing ? 'auto' : 'none';
+    layer.innerHTML = '';
+    const self = this;
+    (this.state.masks || []).forEach((m) => {
+      if (!m.enabled) return;
+      const d = document.createElement('div');
+      d.className = 'studio-mask' + (m.id === this.selectedMaskId ? ' selected' : '');
+      d.style.left = (m.x * 100) + '%';
+      d.style.top = (m.y * 100) + '%';
+      d.style.width = (m.w * 100) + '%';
+      d.style.height = (m.h * 100) + '%';
+      d.style.borderRadius = (m.radius || 0) + 'px';
+      d.dataset.maskId = m.id;
+
+      if (m.kind === 'gaussian') {
+        d.style.backdropFilter = 'blur(' + (m.strength || 12) + 'px)';
+        d.style.webkitBackdropFilter = 'blur(' + (m.strength || 12) + 'px)';
+      } else if (m.kind === 'solid') {
+        d.style.background = this._hexA(m.color || '#000000', m.opacity === undefined ? 1 : m.opacity);
+      } else if (m.kind === 'mosaic') {
+        const cv = document.createElement('canvas');
+        const block = Math.max(4, m.strength || 16);
+        const pxW = Math.max(2, Math.round(rect.w * m.w / block));
+        const pxH = Math.max(2, Math.round(rect.h * m.h / block));
+        cv.width = pxW; cv.height = pxH;
+        cv.className = 'studio-mosaic-canvas';
+        cv.dataset.maskId = m.id;
+        d.style.opacity = m.opacity === undefined ? 1 : m.opacity;
+        d.appendChild(cv);
+        this.drawMosaicOnce();
+      }
+
+      if (this.state.editing) {
+        d.classList.add('editable');
+        const lbl = document.createElement('span');
+        lbl.className = 'studio-mask-label';
+        lbl.textContent = m.label || m.kind;
+        d.appendChild(lbl);
+        ['nw', 'ne', 'sw', 'se'].forEach((corner) => {
+          const h = document.createElement('div');
+          h.className = 'studio-mask-handle ' + corner;
+          h.dataset.corner = corner;
+          this._bindMaskResize(h, m, corner, d);
+          d.appendChild(h);
+        });
+        d.addEventListener('pointerdown', (e) => {
+          if (e.target.classList.contains('studio-mask-handle')) return;
+          this.selectedMaskId = m.id;
+          this._bindMaskMove(e, m, d);
+        });
+      }
+      layer.appendChild(d);
+    });
+  },
+
+  _pushMask(m) {
+    window.emitEvent('nle-mask-change', { mask: m });
+  },
+
+  _bindMaskMove(ev0, mask, el) {
+    const self = this;
+    const startX = ev0.clientX, startY = ev0.clientY;
+    const ox = mask.x, oy = mask.y;
+    const onMove = (e) => {
+      const dx = (e.clientX - startX) / this.contentRect.w;
+      const dy = (e.clientY - startY) / this.contentRect.h;
+      mask.x = Math.max(0, Math.min(1 - mask.w, ox + dx));
+      mask.y = Math.max(0, Math.min(1 - mask.h, oy + dy));
+      self.renderMasks();
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      self._pushMask(mask);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  },
+
+  _bindMaskResize(handle, mask, corner, el) {
+    handle.addEventListener('pointerdown', (e0) => {
+      e0.stopPropagation();
+      const self = this;
+      const startX = e0.clientX, startY = e0.clientY;
+      const o = { x: mask.x, y: mask.y, w: mask.w, h: mask.h };
+      const onMove = (e) => {
+        const dx = (e.clientX - startX) / this.contentRect.w;
+        const dy = (e.clientY - startY) / this.contentRect.h;
+        if (corner.includes('w')) { mask.x = Math.min(o.x + o.w - 0.05, Math.max(0, o.x + dx)); mask.w = o.w - (mask.x - o.x); }
+        if (corner.includes('e')) { mask.w = Math.max(0.05, Math.min(1 - mask.x, o.w + dx)); }
+        if (corner.includes('n')) { mask.y = Math.min(o.y + o.h - 0.05, Math.max(0, o.y + dy)); mask.h = o.h - (mask.y - o.y); }
+        if (corner.includes('s')) { mask.h = Math.max(0.05, Math.min(1 - mask.y, o.h + dy)); }
+        self.renderMasks();
+      };
+      const onUp = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        self._pushMask(mask);
+      };
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+    });
+  },
+
+  _startRaf() {
+    if (this.raf) return;
+    const self = this;
+    let last = 0;
+    const loop = (ts) => {
+      if (ts - last > 66) { last = ts; this.renderSubtitles(); this.drawMosaicOnce(); }
+      this.raf = requestAnimationFrame(loop);
+    };
+    this.raf = requestAnimationFrame(loop);
+    window.setTimeout(() => { if (this.video && this.video.paused) self._stopRaf(); }, 300);
+  },
+
+  _stopRaf() {
+    if (this.raf) { cancelAnimationFrame(this.raf); this.raf = null; }
+  },
+
+  drawMosaicOnce() {
+    const v = this.video;
+    if (!v || !v.videoWidth) return;
+    const rect = this._contentRect();
+    document.querySelectorAll('.studio-mosaic-canvas').forEach((cv) => {
+      const m = (this.state.masks || []).find(mm => mm.id === cv.dataset.maskId);
+      if (!m) return;
+      const block = Math.max(4, m.strength || 16);
+      const sx = m.x * v.videoWidth, sy = m.y * v.videoHeight;
+      const sw = m.w * v.videoWidth, sh = m.h * v.videoHeight;
+      const ctx = cv.getContext('2d');
+      ctx.imageSmoothingEnabled = false;
+      try { ctx.drawImage(v, sx, sy, sw, sh, 0, 0, cv.width, cv.height); } catch (e) {}
+    });
+  }
+};
+
 </script>
 """
 
@@ -1848,6 +2305,8 @@ def main_page() -> None:
             _render_pool_activity()
     # ==========================================================================
     # Top Header & Studio Automation / Manual Pipeline Bar
+    # ==========================================================================    # ==========================================================================
+    # Top Header & Studio Automation / Manual Pipeline Bar
     # ==========================================================================
     with ui.header().classes("bg-[#161618] border-b border-[#2A2A30] px-4 py-2 flex-col gap-2"):
         with ui.row().classes("w-full items-center justify-between flex-wrap gap-2"):
@@ -2101,88 +2560,109 @@ def main_page() -> None:
             with ui.column().classes(
                 "col-span-1 lg:col-span-4 nle-panel p-2.5 h-[360px] lg:h-full min-w-0 min-h-0 flex flex-col flex-nowrap gap-2 overflow-hidden"
             ):
-                with ui.row().classes("w-full items-center justify-between"):
-                    ui.label("Script Bin").classes("text-sm font-bold text-[#00E5FF]")
-                    with ui.row().classes("items-center gap-1"):
-                        def _add_new_line():
-                            if not ctrl.project:
-                                ui.notify("Import a video first.", type="warning")
-                                return
-                            new_id = ctrl.project.next_segment_id()
-                            t0 = round(ctrl.playhead_sec, 2)
-                            from config import Segment
-                            seg = Segment(
-                                id=new_id,
-                                start=t0,
-                                end=round(t0 + 2.5, 2),
-                                source_text="",
-                                khmer_text="សួស្តី",
-                                gender="M",
-                                voice=ctrl.settings.male_voice,
-                            )
-                            ctrl.project.segments.append(seg)
-                            ctrl.project.segments.sort(key=lambda s: (s.start, s.id))
-                            save_project(ctrl.project)
-                            ctrl.selected_seg_id = seg.id
-                            render_script_bin()
-                            render_inspector()
-                            sync_timeline_js()
+                # Left tool rail (CapCut-style): switch tools without dialogs
+                with ui.tabs().props("dense no-caps inline active-bg-color=transparent indicator-color=cyan").classes(
+                    "w-full min-h-0 border-b border-[#2A2A30]"
+                ) as left_tool_tabs:
+                    tool_script = ui.tab("Script", icon="article")
+                    tool_subs = ui.tab("Subs", icon="subtitles")
+                    tool_mask = ui.tab("Mask", icon="blur_on")
+                    tool_xf = ui.tab("Xform", icon="crop_rotate")
+                    tool_exp = ui.tab("Export", icon="movie")
 
-                        ui.button("+ Add Line", on_click=_add_new_line).props("outline color=cyan dense size=sm")
-
-                with ui.row().classes("w-full items-center gap-1.5"):
-                    search_in = ui.input(
-                        placeholder="Search source / Khmer...",
-                        on_change=lambda e: (
-                            setattr(ctrl, "search_query", e.value or ""),
-                            setattr(ctrl, "current_page", 1),
-                            render_script_bin(),
-                        ),
-                    ).props("dark outlined dense clearable").classes("flex-1")
-
-                    jump_in = ui.input(placeholder="MM:SS").props("dark outlined dense").classes("w-20")
-
-                    def _jump_time():
-                        try:
-                            target = parse_timestamp_str(jump_in.value or "0")
-                        except ValueError:
-                            ui.notify("Invalid timecode (use MM:SS or HH:MM:SS).", type="warning")
-                            return
-                        ctrl.playhead_sec = target
-                        ui.run_javascript(f"window.DubStudioNLE.seekVideo({target});")
-                        if ctrl.project:
-                            filtered = ctrl.filtered_segments()
-                            for idx, seg in enumerate(filtered):
-                                if seg.end >= target:
-                                    ctrl.current_page = (idx // PAGE_SIZE) + 1
+                with ui.tab_panels(left_tool_tabs, value=tool_script).classes(
+                    "w-full flex-1 min-h-0 bg-transparent"
+                ):
+                    with ui.tab_panel(tool_script).classes("p-0 flex flex-col flex-nowrap flex-1 min-h-0 overflow-hidden"):
+                        with ui.row().classes("w-full items-center justify-between"):
+                            ui.label("Script Bin").classes("text-sm font-bold text-[#00E5FF]")
+                            with ui.row().classes("items-center gap-1"):
+                                def _add_new_line():
+                                    if not ctrl.project:
+                                        ui.notify("Import a video first.", type="warning")
+                                        return
+                                    new_id = ctrl.project.next_segment_id()
+                                    t0 = round(ctrl.playhead_sec, 2)
+                                    from config import Segment
+                                    seg = Segment(
+                                        id=new_id,
+                                        start=t0,
+                                        end=round(t0 + 2.5, 2),
+                                        source_text="",
+                                        khmer_text="សួស្តី",
+                                        gender="M",
+                                        voice=ctrl.settings.male_voice,
+                                    )
+                                    ctrl.project.segments.append(seg)
+                                    ctrl.project.segments.sort(key=lambda s: (s.start, s.id))
+                                    save_project(ctrl.project)
                                     ctrl.selected_seg_id = seg.id
-                                    break
-                            render_script_bin()
-                            render_inspector()
+                                    render_script_bin()
+                                    render_inspector()
+                                    sync_timeline_js()
 
-                    ui.button("Go", on_click=_jump_time).props("outline color=grey dense size=sm")
+                                ui.button("+ Add Line", on_click=_add_new_line).props("outline color=cyan dense size=sm")
 
-                script_list_box = ui.column().classes("w-full flex-1 overflow-y-auto nle-scroll gap-1.5 pr-1")
+                        with ui.row().classes("w-full items-center gap-1.5"):
+                            search_in = ui.input(
+                                placeholder="Search source / Khmer...",
+                                on_change=lambda e: (
+                                    setattr(ctrl, "search_query", e.value or ""),
+                                    setattr(ctrl, "current_page", 1),
+                                    render_script_bin(),
+                                ),
+                            ).props("dark outlined dense clearable").classes("flex-1")
 
-                with ui.row().classes("w-full items-center justify-between pt-1 border-t border-[#2A2A30]"):
-                    page_info_lbl = ui.label("Page 1 / 1 (0 lines)").classes("text-xs text-gray-400")
-                    with ui.row().classes("items-center gap-1"):
-                        ui.button(
-                            icon="chevron_left",
-                            on_click=lambda: (
-                                setattr(ctrl, "current_page", max(1, ctrl.current_page - 1)),
-                                render_script_bin(),
-                            ),
-                        ).props("flat dense color=cyan size=sm")
-                        ui.button(
-                            icon="chevron_right",
-                            on_click=lambda: (
-                                setattr(ctrl, "current_page", min(ctrl.total_pages(), ctrl.current_page + 1)),
-                                render_script_bin(),
-                            ),
-                        ).props("flat dense color=cyan size=sm")
+                            jump_in = ui.input(placeholder="MM:SS").props("dark outlined dense").classes("w-20")
 
-            # ------------------------------------------------------------------
+                            def _jump_time():
+                                try:
+                                    target = parse_timestamp_str(jump_in.value or "0")
+                                except ValueError:
+                                    ui.notify("Invalid timecode (use MM:SS or HH:MM:SS).", type="warning")
+                                    return
+                                ctrl.playhead_sec = target
+                                ui.run_javascript(f"window.DubStudioNLE.seekVideo({target});")
+                                if ctrl.project:
+                                    filtered = ctrl.filtered_segments()
+                                    for idx, seg in enumerate(filtered):
+                                        if seg.end >= target:
+                                            ctrl.current_page = (idx // PAGE_SIZE) + 1
+                                            ctrl.selected_seg_id = seg.id
+                                            break
+                                    render_script_bin()
+                                    render_inspector()
+
+                            ui.button("Go", on_click=_jump_time).props("outline color=grey dense size=sm")
+
+                        script_list_box = ui.column().classes("w-full flex-1 overflow-y-auto nle-scroll gap-1.5 pr-1")
+
+                        with ui.row().classes("w-full items-center justify-between pt-1 border-t border-[#2A2A30]"):
+                            page_info_lbl = ui.label("Page 1 / 1 (0 lines)").classes("text-xs text-gray-400")
+                            with ui.row().classes("items-center gap-1"):
+                                ui.button(
+                                    icon="chevron_left",
+                                    on_click=lambda: (
+                                        setattr(ctrl, "current_page", max(1, ctrl.current_page - 1)),
+                                        render_script_bin(),
+                                    ),
+                                ).props("flat dense color=cyan size=sm")
+                                ui.button(
+                                    icon="chevron_right",
+                                    on_click=lambda: (
+                                        setattr(ctrl, "current_page", min(ctrl.total_pages(), ctrl.current_page + 1)),
+                                        render_script_bin(),
+                                    ),
+                                ).props("flat dense color=cyan size=sm")
+                    with ui.tab_panel(tool_mask).classes("p-1"):
+                        studio_mask_box = ui.column().classes("w-full gap-1")
+                    with ui.tab_panel(tool_subs).classes("p-1"):
+                        studio_subs_box = ui.column().classes("w-full gap-2")
+                    with ui.tab_panel(tool_xf).classes("p-1"):
+                        studio_xf_box = ui.column().classes("w-full gap-2")
+                    with ui.tab_panel(tool_exp).classes("p-1"):
+                        studio_exp_box = ui.column().classes("w-full gap-2")
+
             # PANE 2 (Top-Center): Live Video Monitor
             # ------------------------------------------------------------------
             with ui.column().classes(
@@ -2457,6 +2937,448 @@ def main_page() -> None:
     # ==========================================================================
     # Rendering & Synchronization Helpers
     # ==========================================================================
+
+    # ==========================================================================
+    # Subtitle & Video Studio tools (hosted in the LEFT panel tool tabs)
+    # ==========================================================================
+
+    def _st_save() -> None:
+        if ctrl.project:
+            save_project(ctrl.project)
+        push_studio_state()
+
+    def _set_style(key: str, val) -> None:
+        if not ctrl.project:
+            return
+        mgr = SubtitleStyleManager(ctrl.project.studio)
+        s = mgr.active()
+        setattr(s, key, val)
+        mgr.update(s)
+        _st_save()
+
+    def _preset_options() -> dict:
+        return {s.id: s.name for s in SubtitleStyleManager(ctrl.project.studio).all()}
+
+    def _on_left_tool_tab(e):
+        """Mask editing is live only while the Mask tool tab is selected."""
+        tab_id = e.args if not isinstance(e.args, (list, tuple)) else e.args[0]
+        ctrl.studio_editing = tab_id == "Mask"
+        if tab_id == "Subs":
+            _sync_style_controls()
+        if tab_id == "Mask":
+            _render_masks_ui()
+        if tab_id == "Xform":
+            _sync_transform_controls()
+        if tab_id == "Export":
+            _sync_export_controls()
+            _update_export_estimate()
+        push_studio_state()
+
+    # ---------------- Subtitles tab ----------------
+    with studio_subs_box:
+        preset_sel = ui.select(options=_preset_options(), label="Style Preset", with_input=True).props(
+            "dark outlined dense"
+        ).classes("w-full")
+        preset_name = ui.input(label="Preset Name").props("dark outlined dense").classes("w-full")
+        with ui.row().classes("w-full gap-1 flex-wrap"):
+            def _st_duplicate():
+                if not ctrl.project:
+                    return
+                mgr = SubtitleStyleManager(ctrl.project.studio)
+                dup = mgr.duplicate(mgr.active().id)
+                if dup:
+                    mgr.set_active(dup.id)
+                    preset_sel.options = _preset_options()
+                    preset_sel.value = dup.id
+                    _sync_style_controls()
+                    push_studio_state()
+                    ui.notify(f"Duplicated as '{dup.name}'.", type="positive")
+
+            def _st_rename():
+                if not ctrl.project or not preset_name.value.strip():
+                    return
+                mgr = SubtitleStyleManager(ctrl.project.studio)
+                mgr.rename(mgr.active().id, preset_name.value.strip())
+                preset_sel.options = _preset_options()
+                ui.notify("Preset renamed.", type="positive")
+
+            def _st_delete():
+                if not ctrl.project:
+                    return
+                mgr = SubtitleStyleManager(ctrl.project.studio)
+                if mgr.delete(mgr.active().id):
+                    ui.notify("Preset deleted.", type="positive")
+                else:
+                    ui.notify("Built-in presets cannot be deleted.", type="warning")
+                preset_sel.options = _preset_options()
+                _sync_style_controls()
+                push_studio_state()
+
+            def _st_apply_preset(e):
+                SubtitleStyleManager(ctrl.project.studio).set_active(e.value or "")
+                preset_name.value = mgr_active_name() if False else (SubtitleStyleManager(ctrl.project.studio).active().name)
+                _sync_style_controls()
+                push_studio_state()
+
+            ui.button("Duplicate", icon="content_copy", on_click=_st_duplicate).props("outline color=cyan dense size=sm")
+            ui.button("Rename", icon="edit", on_click=_st_rename).props("outline color=grey dense size=sm")
+            ui.button("Delete", icon="delete", on_click=_st_delete).props("outline color=red dense size=sm")
+
+        preset_sel.on_value_change(lambda e: _st_apply_preset(e))
+
+        def mgr_active_name():
+            return SubtitleStyleManager(ctrl.project.studio).active().name
+
+        font_sel = ui.select(options=FONT_CHOICES, label="Font Family", with_input=True).props("dark outlined dense").classes("w-full")
+        size_num = ui.number(label="Font Size (px @1080p)", min=8, max=220, step=1).props("dark outlined dense").classes("w-full")
+        with ui.row().classes("w-full gap-2 flex-wrap"):
+            bold_sw = ui.switch("B", value=False).props("dense color=cyan").tooltip("Bold")
+            italic_sw = ui.switch("I", value=False).props("dense color=cyan").tooltip("Italic")
+            underline_sw = ui.switch("U", value=False).props("dense color=cyan").tooltip("Underline")
+            karaoke_sw = ui.switch("Karaoke", value=False).props("dense color=amber").tooltip("Progressive word highlight")
+        text_color = ui.color_input(label="Text Color", value="#FFFFFF").props("dark outlined dense").classes("w-full")
+        text_op = ui.slider(min=0.1, max=1.0, step=0.05, value=1.0).props("color=cyan dense").classes("w-full")
+        outline_color = ui.color_input(label="Outline Color", value="#000000").props("dark outlined dense").classes("w-full")
+        outline_th = ui.slider(min=0.0, max=10.0, step=0.5, value=2.0).props("color=cyan dense").classes("w-full")
+        shadow_col = ui.color_input(label="Shadow Color", value="#000000").props("dark outlined dense").classes("w-full")
+        shadow_st = ui.slider(min=0.0, max=10.0, step=0.5, value=1.5).props("color=cyan dense").classes("w-full")
+        back_color = ui.color_input(label="Box Color", value="#000000").props("dark outlined dense").classes("w-full")
+        back_op = ui.slider(min=0.0, max=1.0, step=0.05, value=0.0).props("color=cyan dense").classes("w-full")
+        border_sel = ui.select({1: "Outline + Shadow", 3: "Opaque Box"}, label="Border Style").props("dark outlined dense").classes("w-full")
+        with ui.row().classes("w-full gap-2"):
+            char_sp = ui.number(label="Char Spacing", min=0, max=30, step=0.5).props("dark outlined dense").classes("flex-1")
+            line_sp = ui.number(label="Line Spacing", min=0.8, max=3.0, step=0.05).props("dark outlined dense").classes("flex-1")
+        with ui.row().classes("w-full gap-2"):
+            align_sel = ui.select({"left": "Left", "center": "Center", "right": "Right"}, label="Align H").props("dark outlined dense").classes("flex-1")
+            pos_sel = ui.select({"bottom": "Bottom", "middle": "Middle", "top": "Top"}, label="Pos V").props("dark outlined dense").classes("flex-1")
+        ui.label("Margin V (%)").classes("text-[10px] text-gray-400")
+        margin_v = ui.slider(min=0.0, max=30.0, step=1.0, value=5.0).props("color=cyan dense").classes("w-full")
+        ui.label("Margin H (%)").classes("text-[10px] text-gray-400")
+        margin_h = ui.slider(min=0.0, max=30.0, step=1.0, value=5.0).props("color=cyan dense").classes("w-full")
+        with ui.row().classes("w-full gap-2"):
+            max_lines_sel = ui.select({0: "Unlimited", 1: "1 line", 2: "2 lines", 3: "3 lines"}, label="Max Lines").props("dark outlined dense").classes("flex-1")
+            max_chars = ui.number(label="Max Chars/Line", min=8, max=120, step=1).props("dark outlined dense").classes("flex-1")
+        autowrap_sw = ui.switch("Auto Wrap", value=True).props("dense color=cyan")
+        ui.label("Edits apply to the preview instantly and are burned into exports.").classes(
+            "text-[10px] text-gray-400"
+        )
+
+    # ---------------- Mask & Blur tab ----------------
+    with studio_mask_box:
+        ui.label(
+            "Hide original embedded subtitles: drag boxes in the preview (this tab active), resize with corner handles."
+        ).classes("text-[10px] text-gray-400")
+
+        mask_box = ui.column().classes("w-full gap-1")
+
+        def _render_masks_ui() -> None:
+            mask_box.clear()
+            if not ctrl.project:
+                return
+            with mask_box:
+                with ui.row().classes("w-full justify-end"):
+                    def _st_add_mask():
+                        from core.video_edit import MaskRegion
+                        m = MaskRegion(
+                            id=uuid.uuid4().hex[:8], label=f"Mask {len(ctrl.project.masks) + 1}",
+                            kind="gaussian", x=0.15, y=0.80, w=0.70, h=0.14, strength=14,
+                        )
+                        ctrl.push_undo()
+                        ctrl.project.masks.append(m.to_dict())
+                        save_project(ctrl.project)
+                        _render_masks_ui()
+                        push_studio_state()
+                        ui.notify("Mask added - drag it in the preview.", type="positive")
+
+                    ui.button("Add Mask", icon="add_box", on_click=_st_add_mask).props(
+                        "color=cyan text-color=black dense"
+                    )
+                if not ctrl.project.masks:
+                    ui.label("No masks yet. Add one and drag it over the original subtitle.").classes(
+                        "text-xs text-gray-500 py-2"
+                    )
+                for m in ctrl.project.masks:
+                    mid = m["id"]
+                    with ui.card().classes("w-full bg-[#1D1D21] border border-[#2A2A30] p-2 gap-1"):
+                        m_label = ui.input(label="Label", value=m.get("label", "")).props("dark outlined dense").classes("w-full")
+                        m_kind = ui.select(
+                            {"gaussian": "Gaussian Blur", "mosaic": "Mosaic", "solid": "Solid Color"},
+                            value=m.get("kind", "gaussian"), label="Type",
+                        ).props("dark outlined dense").classes("w-full")
+                        m_en = ui.switch("Enabled", value=m.get("enabled", True)).props("color=positive dense")
+                        ui.label("Strength (blur px / mosaic block)").classes("text-[10px] text-gray-400")
+                        m_str = ui.slider(min=2, max=60, step=1, value=m.get("strength", 12)).props("color=cyan dense").classes("w-full")
+                        with ui.row().classes("w-full gap-1"):
+                            m_start = ui.number(label="Start s", value=m.get("start", -1), step=0.1).props("dark outlined dense").classes("flex-1")
+                            m_end = ui.number(label="End s", value=m.get("end", -1), step=0.1).props("dark outlined dense").classes("flex-1")
+
+                        def _mask_upd(key, val, mid=mid):
+                            for mm in ctrl.project.masks:
+                                if mm["id"] == mid:
+                                    mm[key] = val
+                            save_project(ctrl.project)
+                            push_studio_state()
+
+                        m_label.on_value_change(lambda e, mid=mid: _mask_upd("label", e.value))
+                        m_kind.on_value_change(lambda e, mid=mid: _mask_upd("kind", e.value))
+                        m_en.on_value_change(lambda e, mid=mid: _mask_upd("enabled", bool(e.value)))
+                        m_str.on_value_change(lambda e, mid=mid: _mask_upd("strength", float(e.value)))
+                        m_start.on_value_change(lambda e, mid=mid: _mask_upd("start", float(e.value)))
+                        m_end.on_value_change(lambda e, mid=mid: _mask_upd("end", float(e.value)))
+
+                        def _st_del_mask(mid=mid):
+                            ctrl.push_undo()
+                            ctrl.project.masks = [mm for mm in ctrl.project.masks if mm["id"] != mid]
+                            save_project(ctrl.project)
+                            _render_masks_ui()
+                            push_studio_state()
+
+                        ui.button("Remove", icon="delete", on_click=_st_del_mask).props("flat dense color=red size=sm")
+
+        _render_masks_ui()
+
+    # ---------------- Transform tab ----------------
+    with studio_xf_box:
+        with ui.row().classes("w-full gap-2 flex-wrap"):
+            flip_h_sw = ui.switch("Flip H").props("dense color=cyan")
+            flip_v_sw = ui.switch("Flip V").props("dense color=cyan")
+
+            def _st_rot(delta):
+                tf = ctrl.project.transform if ctrl.project else {}
+                tf["quarter_turns"] = ((tf.get("quarter_turns", 0)) + delta) % 4
+                _st_save()
+
+            ui.button("90° CW", on_click=lambda: _st_rot(1)).props("outline color=cyan dense size=sm")
+            ui.button("90° CCW", on_click=lambda: _st_rot(-1)).props("outline color=cyan dense size=sm")
+            ui.button("180°", on_click=lambda: _st_rot(2)).props("outline color=cyan dense size=sm")
+        rot_num = ui.number(label="Custom Angle (°)", min=-180, max=180, step=1).props("dark outlined dense").classes("w-full")
+        ui.label("Crop (relative to frame)").classes("text-[10px] text-gray-400")
+        crop_x = ui.slider(min=0.0, max=0.9, step=0.01, value=0.0).props("color=cyan dense").classes("w-full")
+        ui.label("Crop X").classes("text-[10px] text-gray-400")
+        crop_y = ui.slider(min=0.0, max=0.9, step=0.01, value=0.0).props("color=cyan dense").classes("w-full")
+        ui.label("Crop Y").classes("text-[10px] text-gray-400")
+        crop_w = ui.slider(min=0.1, max=1.0, step=0.01, value=1.0).props("color=cyan dense").classes("w-full")
+        ui.label("Crop Width").classes("text-[10px] text-gray-400")
+        crop_h = ui.slider(min=0.1, max=1.0, step=0.01, value=1.0).props("color=cyan dense").classes("w-full")
+        ui.label("Crop Height").classes("text-[10px] text-gray-400")
+        zoom_sl = ui.slider(min=1.0, max=3.0, step=0.05, value=1.0).props("color=cyan dense").classes("w-full")
+        ui.label("Zoom (1 = fit)").classes("text-[10px] text-gray-400")
+        posx_sl = ui.slider(min=-50, max=50, step=1, value=0).props("color=cyan dense").classes("w-full")
+        ui.label("Pan X %").classes("text-[10px] text-gray-400")
+        posy_sl = ui.slider(min=-50, max=50, step=1, value=0).props("color=cyan dense").classes("w-full")
+        ui.label("Pan Y %").classes("text-[10px] text-gray-400")
+
+        def _st_reset_transform():
+            if not ctrl.project:
+                return
+            ctrl.project.transform = {
+                "flip_h": False, "flip_v": False, "quarter_turns": 0, "rotate_deg": 0.0,
+                "crop_x": 0.0, "crop_y": 0.0, "crop_w": 1.0, "crop_h": 1.0,
+                "zoom": 1.0, "pos_x": 0.0, "pos_y": 0.0, "aspect": "original",
+            }
+            save_project(ctrl.project)
+            _sync_transform_controls()
+            push_studio_state()
+            ui.notify("Transform reset.", type="positive")
+
+        ui.button("Reset Transform", icon="restart_alt", on_click=_st_reset_transform).props(
+            "outline color=grey dense size=sm"
+        )
+
+    # ---------------- Export tab ----------------
+    with studio_exp_box:
+        res_sel = ui.select(
+            {**{k: k.replace("x", " × ") if k != "original" else "Original Resolution" for k in RESOLUTION_PRESETS}, "custom": "Custom"},
+            label="Resolution",
+        ).props("dark outlined dense").classes("w-full")
+        with ui.row().classes("w-full gap-1"):
+            custom_w = ui.number(label="W", min=16, max=7680, step=2).props("dark outlined dense").classes("flex-1")
+            custom_h = ui.number(label="H", min=16, max=4320, step=2).props("dark outlined dense").classes("flex-1")
+        aspect_sel = ui.select(
+            {**{k: k if k != "original" else "Original Aspect" for k in ASPECT_PRESETS}, "custom": "Custom (W/H)"},
+            label="Aspect Ratio",
+        ).props("dark outlined dense").classes("w-full")
+        container_sel = ui.select({"mp4": "MP4", "mkv": "MKV", "mov": "MOV", "webm": "WebM"}, label="Format").props("dark outlined dense").classes("w-full")
+        vcodec_sel = ui.select(options={}, label="Video Codec").props("dark outlined dense").classes("w-full")
+        acodec_sel = ui.select(options={}, label="Audio Codec").props("dark outlined dense").classes("w-full")
+        fps_sel = ui.select({0: "Original FPS", 24: "24", 25: "25", 30: "30", 50: "50", 60: "60"}, label="FPS").props("dark outlined dense").classes("w-full")
+        quality_sel = ui.select({q: q for q in QUALITY_PRESETS}, label="Quality Preset").props("dark outlined dense").classes("w-full")
+        with ui.row().classes("w-full gap-1"):
+            vbr = ui.number(label="V kbps (0=auto)", min=0, max=100000, step=100).props("dark outlined dense").classes("flex-1")
+            abr = ui.number(label="A kbps", min=32, max=512, step=32).props("dark outlined dense").classes("flex-1")
+        hw_sw = ui.switch("Hardware Accel (NVENC)", value=False).props("dense color=cyan")
+        audio_mode_sel = ui.select(
+            {"dubbed_mix": "Dub + Music", "dub_only": "Dub Voice Only", "original": "Original Audio"},
+            label="Audio Track",
+        ).props("dark outlined dense").classes("w-full")
+        exp_burn = ui.switch("Burn-in Khmer Subtitles").props("dense color=cyan")
+        exp_srt = ui.switch("Export SRT too").props("dense color=cyan")
+        est_lbl = ui.label("Estimated size: -").classes("text-xs font-mono text-amber-400")
+
+        def _st_export_now():
+            if not ctrl.project:
+                ui.notify("Import a video first.", type="warning")
+                return
+            proj = ctrl.project
+            ctrl.run_background(
+                "Studio Export",
+                lambda cb: export_project_mp4(proj, progress_cb=cb, cancel_event=ctrl.cancel_event),
+                on_done=lambda: ui.notify("Studio export finished.", type="positive"),
+            )
+
+        ui.button("Export Now", icon="movie", on_click=_st_export_now).props("color=positive dense size=sm")
+        ui.label("Renders all studio edits (masks, transform, subtitle style).").classes("text-[10px] text-gray-400")
+
+    # ---------------- Studio wiring (controls <-> project <-> preview) ----------------
+    _style_ctrl_refs = {
+        "font_family": font_sel, "font_size": size_num, "bold": bold_sw, "italic": italic_sw,
+        "underline": underline_sw, "karaoke": karaoke_sw, "text_color": text_color,
+        "text_opacity": text_op, "outline_color": outline_color, "outline_thickness": outline_th,
+        "shadow_color": shadow_col, "shadow_strength": shadow_st, "back_color": back_color,
+        "back_opacity": back_op, "border_style": border_sel, "char_spacing": char_sp,
+        "line_spacing": line_sp, "align_h": align_sel, "position_v": pos_sel,
+        "margin_v": margin_v, "margin_h": margin_h, "max_lines": max_lines_sel,
+        "max_chars_per_line": max_chars, "auto_wrap": autowrap_sw,
+    }
+
+    def _tf_set(key: str, val) -> None:
+        if not ctrl.project:
+            return
+        ctrl.project.transform[key] = val
+        save_project(ctrl.project)
+        push_studio_state()
+
+    def _sync_style_controls() -> None:
+        if not ctrl.project:
+            return
+        mgr = SubtitleStyleManager(ctrl.project.studio)
+        active = mgr.active()
+        for key, ctrl_ref in _style_ctrl_refs.items():
+            try:
+                ctrl_ref.value = getattr(active, key)
+            except Exception:
+                pass
+
+    def _sync_transform_controls() -> None:
+        tf = ctrl.project.transform if ctrl.project else {}
+        flip_h_sw.value = bool(tf.get("flip_h", False))
+        flip_v_sw.value = bool(tf.get("flip_v", False))
+        rot_num.value = float(tf.get("rotate_deg", 0.0))
+        crop_x.value = float(tf.get("crop_x", 0.0))
+        crop_y.value = float(tf.get("crop_y", 0.0))
+        crop_w.value = float(tf.get("crop_w", 1.0))
+        crop_h.value = float(tf.get("crop_h", 1.0))
+        zoom_sl.value = float(tf.get("zoom", 1.0))
+        posx_sl.value = float(tf.get("pos_x", 0.0))
+        posy_sl.value = float(tf.get("pos_y", 0.0))
+
+    def _sync_export_controls() -> None:
+        ec = ctrl.project.export_cfg if ctrl.project else {}
+        res_sel.value = ec.get("resolution", "original")
+        custom_w.value = int(ec.get("custom_w", 1920))
+        custom_h.value = int(ec.get("custom_h", 1080))
+        aspect_sel.value = ec.get("aspect", "original")
+        container_sel.value = ec.get("container", "mp4")
+        vcodec_sel.options = {k: k for k in VCODEC_CHOICES if ec.get("container", "mp4") in VCODEC_CHOICES[k]}
+        vcodec_sel.value = ec.get("vcodec", "libx264")
+        acodec_sel.options = {k: k for k in ACODEC_BY_CONTAINER.get(ec.get("container", "mp4"), ["copy"])}
+        acodec_sel.value = ec.get("acodec", "copy")
+        fps_sel.value = int(ec.get("fps", 0))
+        quality_sel.value = ec.get("quality", "medium")
+        vbr.value = int(ec.get("v_bitrate_kbps", 0))
+        abr.value = int(ec.get("a_bitrate_kbps", 192))
+        hw_sw.value = bool(ec.get("hw_accel", False))
+        audio_mode_sel.value = ec.get("audio_mode", "dubbed_mix")
+        if ctrl.project:
+            exp_burn.value = ctrl.project.burn_subtitles
+            exp_srt.value = bool(ec.get("export_srt", True))
+
+    def _update_export_estimate() -> None:
+        if not ctrl.project:
+            return
+        from core.video_edit import ExportSettings as _ES
+        ec = _ES.from_dict(ctrl.project.export_cfg)
+        base_w, base_h = 1920, 1080
+        try:
+            media = probe_media_info(ctrl.project.video_path)
+            base_w = int(media.get("width") or 1920)
+            base_h = int(media.get("height") or 1080)
+        except Exception:
+            pass
+        mb = ec.estimate_size_mb(float(ctrl.project.duration or 0), base_w, base_h)
+        w, h = ec.resolved_resolution(base_w, base_h)
+        est_lbl.text = f"Est: {mb:.0f} MB • {w}×{h} • {ec.effective_vcodec()}"
+
+    def _set_export(key: str, val) -> None:
+        if not ctrl.project:
+            return
+        ctrl.project.export_cfg[key] = val
+        if key == "container":
+            vcodec_sel.options = {k: k for k in VCODEC_CHOICES if val in VCODEC_CHOICES[k]}
+            if ctrl.project.export_cfg.get("vcodec") not in vcodec_sel.options:
+                ctrl.project.export_cfg["vcodec"] = "libx264"
+                vcodec_sel.value = "libx264"
+            opts = ACODEC_BY_CONTAINER.get(val, ["copy"])
+            acodec_sel.options = {k: k for k in opts}
+            if ctrl.project.export_cfg.get("acodec") not in opts:
+                ctrl.project.export_cfg["acodec"] = opts[0]
+                acodec_sel.value = opts[0]
+        if key == "resolution":
+            custom_w.visible = custom_h.visible = val == "custom"
+        save_project(ctrl.project)
+        _update_export_estimate()
+
+    def _st_bind_all() -> None:
+        preset_sel.on_value_change(lambda e: (
+            SubtitleStyleManager(ctrl.project.studio).set_active(e.value or ""),
+            setattr(preset_name, "value", SubtitleStyleManager(ctrl.project.studio).active().name),
+            _sync_style_controls(),
+            push_studio_state(),
+        ))
+        for key, ctrl_ref in _style_ctrl_refs.items():
+            kind = type(ctrl_ref).__name__
+            if kind == "Slider":
+                ctrl_ref.on_value_change(lambda e, k=key: _set_style(k, float(e.value)))
+            elif kind == "Number":
+                ctrl_ref.on_value_change(lambda e, k=key: _set_style(k, int(e.value) if e.value is not None else None))
+            elif kind == "Switch":
+                ctrl_ref.on_value_change(lambda e, k=key: _set_style(k, bool(e.value)))
+            else:  # select / color_input
+                ctrl_ref.on_value_change(lambda e, k=key: _set_style(k, e.value))
+        flip_h_sw.on_value_change(lambda e: _tf_set("flip_h", bool(e.value)))
+        flip_v_sw.on_value_change(lambda e: _tf_set("flip_v", bool(e.value)))
+        rot_num.on_value_change(lambda e: _tf_set("rotate_deg", float(e.value or 0)))
+        crop_x.on_value_change(lambda e: _tf_set("crop_x", float(e.value)))
+        crop_y.on_value_change(lambda e: _tf_set("crop_y", float(e.value)))
+        crop_w.on_value_change(lambda e: _tf_set("crop_w", float(e.value)))
+        crop_h.on_value_change(lambda e: _tf_set("crop_h", float(e.value)))
+        zoom_sl.on_value_change(lambda e: _tf_set("zoom", float(e.value)))
+        posx_sl.on_value_change(lambda e: _tf_set("pos_x", float(e.value)))
+        posy_sl.on_value_change(lambda e: _tf_set("pos_y", float(e.value)))
+        res_sel.on_value_change(lambda e: _set_export("resolution", e.value))
+        custom_w.on_value_change(lambda e: _set_export("custom_w", int(e.value or 1920)))
+        custom_h.on_value_change(lambda e: _set_export("custom_h", int(e.value or 1080)))
+        aspect_sel.on_value_change(lambda e: _set_export("aspect", e.value))
+        container_sel.on_value_change(lambda e: _set_export("container", e.value))
+        vcodec_sel.on_value_change(lambda e: _set_export("vcodec", e.value))
+        acodec_sel.on_value_change(lambda e: _set_export("acodec", e.value))
+        fps_sel.on_value_change(lambda e: _set_export("fps", int(e.value or 0)))
+        quality_sel.on_value_change(lambda e: _set_export("quality", e.value))
+        vbr.on_value_change(lambda e: _set_export("v_bitrate_kbps", int(e.value or 0)))
+        abr.on_value_change(lambda e: _set_export("a_bitrate_kbps", int(e.value or 192)))
+        hw_sw.on_value_change(lambda e: _set_export("hw_accel", bool(e.value)))
+        audio_mode_sel.on_value_change(lambda e: _set_export("audio_mode", e.value))
+        exp_burn.on_value_change(
+            lambda e: (
+                setattr(ctrl.project, "burn_subtitles", bool(e.value)) if ctrl.project else None,
+                save_project(ctrl.project) if ctrl.project else None,
+            )
+        )
+        exp_srt.on_value_change(lambda e: _set_export("export_srt", bool(e.value)))
+        left_tool_tabs.on("update:model-value", _on_left_tool_tab)
+
+    _st_bind_all()
+
     def render_script_bin() -> None:
         script_list_box.clear()
         filtered = ctrl.filtered_segments()
@@ -2567,6 +3489,7 @@ def main_page() -> None:
                 )
 
                 def _apply_seg_edits():
+                    ctrl.push_undo()
                     seg.khmer_text = (kh_area.value or "").strip()
                     seg.start = max(0.0, float(start_num.value or 0.0))
                     seg.end = max(seg.start + 0.1, float(end_num.value or (seg.start + 1.0)))
@@ -2625,9 +3548,14 @@ def main_page() -> None:
             muted_attr = "muted"
 
         video_html.content = f"""
-        <video id="nle-video" src="{v_url}" {muted_attr} controls playsinline></video>
+        <div id="nle-video-stage" style="position:relative; width:100%; background:#000; overflow:hidden; border-radius:6px;">
+          <video id="nle-video" src="{v_url}" {muted_attr} controls playsinline style="width:100%; display:block;"></video>
+          <div id="nle-mask-layer" style="position:absolute; left:0; top:0; width:100%; height:100%; pointer-events:{'auto' if ctrl.studio_editing else 'none'}; z-index:30;"></div>
+          <div id="nle-sub-layer" style="position:absolute; left:0; top:0; width:100%; height:100%; pointer-events:none; z-index:35;"></div>
+        </div>
         {dub_audio_tag}
         """
+        push_studio_state()
         ui.timer(
             0.15,
             lambda: ui.run_javascript(
@@ -2636,9 +3564,10 @@ def main_page() -> None:
                 const dub = document.getElementById('nle-dub-audio');
                 if (vid && !vid.dataset.bound) {
                   vid.dataset.bound = '1';
+                  if (window.DubStudioStudio) window.DubStudioStudio.bind();
                   vid.addEventListener('timeupdate', () => {
                     window.DubStudioNLE.updatePlayhead(vid.currentTime);
-                    window.dispatchEvent(new CustomEvent('nle-timeupdate', { detail: { time: vid.currentTime, duration: vid.duration || 0 } }));
+                    window.emitEvent('nle-timeupdate', { time: vid.currentTime, duration: vid.duration || 0 });
                   });
                   vid.addEventListener('play', () => { if (dub) { dub.currentTime = vid.currentTime; dub.play().catch(()=>{}); } });
                   vid.addEventListener('pause', () => { if (dub) dub.pause(); });
@@ -2680,6 +3609,32 @@ def main_page() -> None:
             )
         ui.run_javascript("\n".join(js_calls))
 
+    def push_studio_state(editing: Optional[bool] = None) -> None:
+        """Push subtitle/mask/transform state to the real-time preview overlays."""
+        if not ctrl.project:
+            return
+        style = SubtitleStyleManager(ctrl.project.studio).active()
+        payload = {
+            "studio": ctrl.project.studio,
+            "style": style.to_dict(),
+            "masks": ctrl.project.masks,
+            "transform": ctrl.project.transform,
+            "segments": [
+                {"id": s.id, "start": s.start, "end": s.end, "khmer": s.khmer_text}
+                for s in ctrl.project.segments
+            ],
+            "editing": ctrl.studio_editing if editing is None else editing,
+        }
+        ui.run_javascript(f"window.DubStudioStudio && window.DubStudioStudio.apply({json.dumps(payload)});")
+
+    ctrl.render_callbacks["render_all"] = lambda: (
+        render_script_bin(),
+        render_inspector(),
+        render_video_monitor(),
+        sync_timeline_js(reinit_wavesurfers=True),
+        push_studio_state(),
+    )
+
     def refresh_all_views() -> None:
         if ctrl.project:
             sfx_slider.value = ctrl.project.sfx_volume_db
@@ -2697,6 +3652,7 @@ def main_page() -> None:
         render_script_bin()
         render_video_monitor()
         render_inspector()
+        push_studio_state()
         ui.timer(0.2, lambda: sync_timeline_js(reinit_wavesurfers=True), once=True)
 
     # Custom DOM -> Python timeline events
@@ -2710,7 +3666,11 @@ def main_page() -> None:
                 f"{format_timestamp_short(ctrl.playhead_sec)} / {format_timestamp_short(float(e.args.get('duration') or (ctrl.project.duration if ctrl.project else 0.0)))}",
             ),
             setattr(subtitle_overlay, "text", ctrl.active_subtitle_at(ctrl.playhead_sec)),
-            setattr(subtitle_overlay, "visible", bool(subtitle_overlay.text)),
+            setattr(
+                subtitle_overlay,
+                "visible",
+                bool(subtitle_overlay.text) and not (ctrl.project and ctrl.project.studio.get("enabled", True)),
+            ),
         ),
     )
 
@@ -2731,6 +3691,7 @@ def main_page() -> None:
         seg = ctrl.project.get_segment(sid)
         if not seg:
             return
+        ctrl.push_undo()
         seg.start = max(0.0, float(e.args.get("start", seg.start)))
         seg.end = max(seg.start + 0.1, float(e.args.get("end", seg.end)))
         save_project(ctrl.project)
@@ -2739,6 +3700,115 @@ def main_page() -> None:
 
     ui.on("nle-select-clip", _on_clip_selected_js)
     ui.on("nle-move-clip", _on_clip_moved_js)
+
+    # ---------------- Subtitle/Video Studio events ----------------
+    def _on_mask_changed_js(e):
+        """Client finished dragging/resizing a mask - persist it (no push back)."""
+        if not ctrl.project:
+            return
+        detail = e.args.get("mask") if isinstance(e.args, dict) else (e.args[0] if isinstance(e.args, list) else None)
+        if not detail or not detail.get("id"):
+            return
+        for i, m in enumerate(ctrl.project.masks):
+            if m.get("id") == detail["id"]:
+                ctrl.project.masks[i] = dict(detail)
+                save_project(ctrl.project)
+                return
+        ctrl.project.masks.append(dict(detail))
+        save_project(ctrl.project)
+
+    def _on_studio_undo(e):
+        if ctrl.undo():
+            ui.notify("Undo", type="info")
+        else:
+            ui.notify("Nothing to undo.", type="info")
+
+    def _on_studio_redo(e):
+        if ctrl.redo():
+            ui.notify("Redo", type="info")
+        else:
+            ui.notify("Nothing to redo.", type="info")
+
+    def _on_studio_split(e):
+        if not ctrl.project or ctrl.selected_seg_id is None:
+            ui.notify("Select a clip first.", type="warning")
+            return
+        seg = ctrl.project.get_segment(ctrl.selected_seg_id)
+        t = ctrl.playhead_sec
+        if not seg or not (seg.start + 0.2 < t < seg.end - 0.2):
+            ui.notify("Put the playhead inside the selected clip to split.", type="warning")
+            return
+        ctrl.push_undo()
+        frac = (t - seg.start) / max(0.01, seg.end - seg.start)
+        words = (seg.khmer_text or "").split()
+        cut = max(1, min(len(words) - 1, int(round(len(words) * frac)))) if len(words) > 1 else len(words)
+        t1, t2 = " ".join(words[:cut]), " ".join(words[cut:])
+        from config import Segment as SegCls
+        new_seg = SegCls(
+            id=ctrl.project.next_segment_id(),
+            start=t, end=seg.end,
+            source_text=seg.source_text,
+            khmer_text=t2 or seg.khmer_text,
+            gender=seg.gender, voice=seg.voice, speed_pct=seg.speed_pct,
+        )
+        seg.end = t
+        seg.khmer_text = t1 or seg.khmer_text
+        seg.tts_audio_path = ""
+        seg.tts_duration = 0.0
+        seg.tts_signature = ""
+        new_seg.tts_audio_path = ""
+        new_seg.tts_duration = 0.0
+        ctrl.project.segments.append(new_seg)
+        ctrl.project.segments.sort(key=lambda s: (s.start, s.id))
+        save_project(ctrl.project)
+        ctrl.render_callbacks.get("render_all", lambda: None)()
+        ui.notify(f"Clip #{seg.id} split at {t:.2f}s.", type="positive")
+
+    def _on_studio_merge(e):
+        if not ctrl.project or ctrl.selected_seg_id is None:
+            ui.notify("Select a clip first.", type="warning")
+            return
+        seg = ctrl.project.get_segment(ctrl.selected_seg_id)
+        if not seg:
+            return
+        nxt = min(
+            (s for s in ctrl.project.segments if s.id != seg.id and s.start >= seg.end - 0.05),
+            key=lambda s: s.start,
+            default=None,
+        )
+        if not nxt:
+            ui.notify("No adjacent clip after this one to merge.", type="warning")
+            return
+        ctrl.push_undo()
+        seg.end = max(seg.end, nxt.end)
+        seg.khmer_text = ((seg.khmer_text or "") + " " + (nxt.khmer_text or "")).strip()
+        if not seg.source_text and nxt.source_text:
+            seg.source_text = nxt.source_text
+        ctrl.project.segments = [s for s in ctrl.project.segments if s.id != nxt.id]
+        ctrl.selected_seg_id = seg.id
+        save_project(ctrl.project)
+        ctrl.render_callbacks.get("render_all", lambda: None)()
+        ui.notify(f"Merged #{seg.id} + #{nxt.id}.", type="positive")
+
+    def _on_key_toggle_play(e):
+        ui.run_javascript(
+            "const v=document.getElementById('nle-video'); if(v){ if(v.paused){v.play();}else{v.pause();} }"
+        )
+
+    def _on_key_seek(e):
+        detail = e.args if isinstance(e.args, dict) else {}
+        delta = float(detail.get("delta", 0.1))
+        ui.run_javascript(
+            f"const v=document.getElementById('nle-video'); if(v) window.DubStudioNLE.seekVideo(Math.max(0, v.currentTime + ({delta})));"
+        )
+
+    ui.on("nle-mask-change", _on_mask_changed_js)
+    ui.on("nle-undo", _on_studio_undo)
+    ui.on("nle-redo", _on_studio_redo)
+    ui.on("nle-split-clip", _on_studio_split)
+    ui.on("nle-merge-selected", _on_studio_merge)
+    ui.on("nle-key-toggle-play", _on_key_toggle_play)
+    ui.on("nle-key-seek", _on_key_seek)
 
     # Periodic UI sync timer for background jobs & batch queue
     def _poll_background() -> None:

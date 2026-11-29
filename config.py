@@ -360,6 +360,10 @@ class ProjectState:
     ducking_db: float = -10.0
     burn_subtitles: bool = False
     original_voice_mode: str = "remove"  # "remove" | "keep_ducked"
+    studio: dict = field(default_factory=lambda: {"styles": [], "active_style_id": "", "enabled": True})
+    masks: list = field(default_factory=list)      # MaskRegion dicts (blur/mask editor)
+    transform: dict = field(default_factory=dict)  # TransformSettings dict
+    export_cfg: dict = field(default_factory=dict) # ExportSettings dict
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 
@@ -390,6 +394,24 @@ class ProjectState:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ProjectState":
         segments = [Segment.from_dict(s) for s in data.get("segments", [])]
+        from core.video_edit import ExportSettings, TransformSettings  # local import: config <- core
+        studio = data.get("studio") or {"styles": [], "active_style_id": "", "enabled": True}
+        studio.setdefault("styles", [])
+        studio.setdefault("active_style_id", "")
+        if not studio.get("styles"):
+            from core.subtitle_studio import studio_dict_for_project
+            studio = studio_dict_for_project()
+        else:
+            # ensure builtin presets always exist + active id is resolvable
+            from core.subtitle_studio import default_presets
+            existing_ids = {s.get("id") for s in studio.get("styles", [])}
+            for preset in default_presets():
+                if preset.id not in existing_ids:
+                    studio["styles"].append(preset.to_dict())
+            if studio.get("active_style_id") not in existing_ids:
+                studio["active_style_id"] = "classic"
+        transform = TransformSettings.from_dict(data.get("transform") or {}).to_dict()
+        export_cfg = ExportSettings.from_dict(data.get("export_cfg") or {}).to_dict()
         return cls(
             project_id=str(data.get("project_id", "")),
             video_path=str(data.get("video_path", "")),
@@ -406,6 +428,10 @@ class ProjectState:
             ducking_db=float(data.get("ducking_db", -10.0)),
             burn_subtitles=bool(data.get("burn_subtitles", False)),
             original_voice_mode=str(data.get("original_voice_mode", "remove")),
+            studio=studio,
+            masks=[dict(m) for m in data.get("masks", [])],
+            transform=transform,
+            export_cfg=export_cfg,
             created_at=float(data.get("created_at", time.time())),
             updated_at=float(data.get("updated_at", time.time())),
         )
@@ -440,6 +466,8 @@ def create_project(
         original_voice_mode=settings.original_voice_mode,
     )
     proj.project_dir.mkdir(parents=True, exist_ok=True)
+    from core.subtitle_studio import studio_dict_for_project
+    proj.studio = studio_dict_for_project()
     save_project(proj)
     return proj
 
