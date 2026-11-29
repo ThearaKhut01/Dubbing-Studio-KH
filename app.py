@@ -421,6 +421,33 @@ HEAD_HTML = """
   .nle-scroll::-webkit-scrollbar-thumb:hover {
     background: #00E5FF;
   }
+  #nle-timeline-wrap {
+    position: relative;
+    padding-left: 150px;
+  }
+  #nle-gutter {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: 148px;
+    background: #131316;
+    border: 1px solid #2A2A30;
+    border-radius: 6px;
+    overflow: hidden;
+    z-index: 5;
+    user-select: none;
+  }
+  .tl-gutter-cell {
+    border-bottom: 1px solid #232329;
+    padding: 2px 10px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    box-sizing: border-box;
+  }
+  .tl-gutter-title { font-size: 11px; font-weight: 700; color: #E5E7EB; line-height: 15px; }
+  .tl-gutter-sub { font-size: 10px; color: #6B7280; line-height: 13px; }
   #nle-timeline-viewport {
     position: relative;
     width: 100%;
@@ -428,10 +455,37 @@ HEAD_HTML = """
     min-width: 0;
     overflow-x: auto;
     overflow-y: hidden;
-    background: #101013;
+    background: #0C0C0F;
     border: 1px solid #2A2A30;
     border-radius: 6px;
     user-select: none;
+    cursor: default;
+  }
+  #nle-timeline-inner { position: relative; height: 196px; min-width: 100%; }
+  #nle-ruler {
+    position: relative;
+    height: 26px;
+    background: linear-gradient(180deg, #191920, #141419);
+    border-bottom: 1px solid #2E2E36;
+    cursor: pointer;
+    overflow: hidden;
+  }
+  .tl-tick-major {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    border-left: 1px solid #3E3E4A;
+    padding-left: 5px;
+    font: 10px/26px ui-monospace, monospace;
+    color: #B9BDC7;
+    pointer-events: none;
+  }
+  .tl-tick-minor {
+    position: absolute;
+    top: 19px;
+    height: 7px;
+    border-left: 1px solid #2A2A33;
+    pointer-events: none;
   }
   #nle-playhead {
     position: absolute;
@@ -452,35 +506,75 @@ HEAD_HTML = """
     border-right: 6px solid transparent;
     border-top: 8px solid #FF3B30;
   }
+  #nle-time-chip {
+    position: absolute;
+    top: 3px;
+    transform: translateX(-50%);
+    background: #FF3B30;
+    color: #fff;
+    font: 10px/14px ui-monospace, monospace;
+    padding: 1px 5px;
+    border-radius: 3px;
+    z-index: 45;
+    pointer-events: none;
+    white-space: nowrap;
+    box-shadow: 0 1px 4px rgba(0,0,0,0.5);
+  }
+  #nle-dub-track {
+    position: relative;
+    height: 58px;
+    border-bottom: 1px solid #232329;
+    background: repeating-linear-gradient(180deg, #15151A, #15151A 28px, #131318 28px, #131318 58px);
+  }
+  #ws-vocals { position: relative; height: 54px; border-bottom: 1px solid #232329; background: #0F1116; }
+  #ws-sfx { position: relative; height: 54px; background: #101018; }
   .tl-clip {
     position: absolute;
-    top: 6px;
-    height: 36px;
-    border-radius: 5px;
-    padding: 2px 6px;
+    top: 5px;
+    height: 48px;
+    border-radius: 6px;
+    padding: 4px 7px;
     font-size: 11px;
-    line-height: 15px;
+    line-height: 16px;
     overflow: hidden;
     white-space: nowrap;
     text-overflow: ellipsis;
     cursor: grab;
-    border: 1px solid rgba(255,255,255,0.2);
+    border: 1px solid rgba(255,255,255,0.28);
     box-sizing: border-box;
-    transition: box-shadow 0.1s ease;
+    color: #F3F4F6;
+    box-shadow: 0 2px 6px rgba(0,0,0,0.45), inset 0 1px 0 rgba(255,255,255,0.10);
+    transition: box-shadow 0.1s ease, filter 0.1s ease;
   }
+  .tl-clip:hover { filter: brightness(1.18); }
   .tl-clip.selected {
     border: 2px solid #FFFFFF;
-    box-shadow: 0 0 10px rgba(0, 229, 255, 0.6);
+    box-shadow: 0 0 0 1px #00E5FF, 0 0 14px rgba(0, 229, 255, 0.55);
     z-index: 20;
+  }
+  .tl-clip .tl-chip {
+    display: inline-block;
+    font: 9px/14px ui-monospace, monospace;
+    background: rgba(255,255,255,0.24);
+    border-radius: 3px;
+    padding: 0 4px;
+    margin-right: 5px;
+    vertical-align: middle;
+  }
+  .tl-clip .tl-ovf {
+    background: rgba(239, 68, 68, 0.9);
+    color: #fff;
+    margin-left: 4px;
   }
   .tl-resize-handle {
     position: absolute;
     top: 0;
     bottom: 0;
-    width: 7px;
+    width: 8px;
     cursor: ew-resize;
-    background: rgba(255,255,255,0.16);
+    background: rgba(255,255,255,0.18);
   }
+  .tl-resize-handle:hover { background: rgba(0,229,255,0.45); }
   .tl-resize-handle.left { left: 0; border-radius: 4px 0 0 4px; }
   .tl-resize-handle.right { right: 0; border-radius: 0 4px 4px 0; }
 </style>
@@ -495,6 +589,13 @@ window.DubStudioNLE = {
   playhead: 0,
   renderedRange: [0, 0],
 
+  _fmt(t) {
+    const m = Math.floor(t / 60);
+    const s = Math.floor(t % 60);
+    const d = Math.floor((t % 1) * 10);
+    return String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0') + '.' + d;
+  },
+
   initWavesurfers(vocalsUrl, vocalsPeaks, sfxUrl, sfxPeaks, duration) {
     this.duration = Math.max(10, duration || 60);
     if (this.wsVocals) { try { this.wsVocals.destroy(); } catch(e){} this.wsVocals = null; }
@@ -506,7 +607,7 @@ window.DubStudioNLE = {
     if (vEl && vocalsPeaks && vocalsPeaks.length > 0) {
       this.wsVocals = WaveSurfer.create({
         container: vEl,
-        height: 46,
+        height: 48,
         waveColor: '#00E5FF',
         progressColor: '#0891B2',
         cursorWidth: 0,
@@ -519,7 +620,7 @@ window.DubStudioNLE = {
     if (sEl && sfxPeaks && sfxPeaks.length > 0) {
       this.wsSfx = WaveSurfer.create({
         container: sEl,
-        height: 46,
+        height: 48,
         waveColor: '#8B5CF6',
         progressColor: '#6D28D9',
         cursorWidth: 0,
@@ -529,6 +630,8 @@ window.DubStudioNLE = {
         duration: this.duration,
       });
     }
+    this._zoomWaves();
+    this._updateGutter();
   },
 
   setTimelineData(clips, duration, pxPerSec, selectedId) {
@@ -541,19 +644,40 @@ window.DubStudioNLE = {
     const inner = document.getElementById('nle-timeline-inner');
     if (inner) inner.style.width = totalW + 'px';
 
+    this._zoomWaves();
+    this._updateGutter();
     this.renderRuler(totalW);
     this.renderVisibleClips(true);
     this.updatePlayhead(this.playhead);
+  },
+
+  _zoomWaves() {
+    // Keep the waveform tracks in sync with the ruler/clip zoom level.
+    [this.wsVocals, this.wsSfx].forEach(ws => {
+      if (ws && typeof ws.zoom === 'function') {
+        try { ws.zoom(this.pxPerSec); } catch(e) {}
+      }
+    });
+  },
+
+  _updateGutter() {
+    const el = document.getElementById('nle-gutter-dub-sub');
+    if (el) el.textContent = this.clips.length + ' clips • ' + this.duration.toFixed(1) + 's';
+    const zoomEl = document.getElementById('nle-gutter-zoom');
+    if (zoomEl) zoomEl.textContent = 'Zoom: ' + Math.round(this.pxPerSec) + ' px/s';
   },
 
   renderRuler(totalW) {
     const ruler = document.getElementById('nle-ruler');
     if (!ruler) return;
     let step = 1;
-    if (this.pxPerSec < 15) step = 30;
+    if (this.pxPerSec < 6) step = 60;
+    else if (this.pxPerSec < 15) step = 30;
     else if (this.pxPerSec < 28) step = 10;
     else if (this.pxPerSec < 55) step = 5;
-    else step = 2;
+    else if (this.pxPerSec < 110) step = 2;
+    else step = 1;
+    const minorStep = step / 5;
 
     const vp = document.getElementById('nle-timeline-viewport');
     const scrollLeft = vp ? vp.scrollLeft : 0;
@@ -567,7 +691,13 @@ window.DubStudioNLE = {
       const mins = Math.floor(t / 60);
       const secs = Math.floor(t % 60);
       const lbl = String(mins).padStart(2, '0') + ':' + String(secs).padStart(2, '0');
-      html += `<div style="position:absolute;left:${x}px;top:0;height:100%;border-left:1px solid #33333A;padding-left:4px;font-size:10px;color:#9CA3AF;pointer-events:none;">${lbl}</div>`;
+      html += '<div class="tl-tick-major" style="left:' + x + 'px;">' + lbl + '</div>';
+      if (t + minorStep <= endT) {
+        for (let k = 1; k < 5; k++) {
+          const mx = Math.round((t + k * minorStep) * this.pxPerSec);
+          html += '<div class="tl-tick-minor" style="left:' + mx + 'px;"></div>';
+        }
+      }
     }
     ruler.innerHTML = html;
   },
@@ -592,20 +722,35 @@ window.DubStudioNLE = {
     for (const c of this.clips) {
       if (c.end < winStart || c.start > winEnd) continue;
       const left = c.start * this.pxPerSec;
-      const width = Math.max(18, (c.end - c.start) * this.pxPerSec);
+      const width = Math.max(20, (c.end - c.start) * this.pxPerSec);
+      const isF = c.gender === 'F';
       const el = document.createElement('div');
       el.className = 'tl-clip khmer-font' + (c.id === this.selectedId ? ' selected' : '');
-      let bg = c.gender === 'F' ? 'rgba(236, 72, 153, 0.35)' : 'rgba(0, 229, 255, 0.28)';
-      if (c.overflow) bg = 'rgba(239, 68, 68, 0.45)';
+      let bg = isF
+        ? 'linear-gradient(180deg, rgba(190,24,93,0.72), rgba(114,10,58,0.85))'
+        : 'linear-gradient(180deg, rgba(8,145,178,0.62), rgba(6,86,128,0.82))';
+      if (c.overflow) bg = 'linear-gradient(180deg, rgba(220,38,38,0.68), rgba(130,18,18,0.85))';
       el.style.left = left + 'px';
       el.style.width = width + 'px';
       el.style.background = bg;
       el.dataset.id = c.id;
 
+      const chip = document.createElement('span');
+      chip.className = 'tl-chip';
+      chip.textContent = '#' + c.id + (isF ? ' \u2640' : ' \u2642');
+      el.appendChild(chip);
+
       const label = document.createElement('span');
       label.style.pointerEvents = 'none';
-      label.textContent = `#${c.id} ${c.text || ''}`;
+      label.textContent = c.text || '';
       el.appendChild(label);
+
+      if (c.overflow) {
+        const ovf = document.createElement('span');
+        ovf.className = 'tl-chip tl-ovf';
+        ovf.textContent = '\u26A0 OVER';
+        el.appendChild(ovf);
+      }
 
       const hL = document.createElement('div');
       hL.className = 'tl-resize-handle left';
@@ -642,7 +787,7 @@ window.DubStudioNLE = {
           clip.end = Math.max(origStart + 0.15, origEnd + dt);
         }
         el.style.left = (clip.start * this.pxPerSec) + 'px';
-        el.style.width = Math.max(18, (clip.end - clip.start) * this.pxPerSec) + 'px';
+        el.style.width = Math.max(20, (clip.end - clip.start) * this.pxPerSec) + 'px';
       };
 
       const onUp = () => {
@@ -664,7 +809,13 @@ window.DubStudioNLE = {
   updatePlayhead(t) {
     this.playhead = Math.max(0, t || 0);
     const ph = document.getElementById('nle-playhead');
-    if (ph) ph.style.left = (this.playhead * this.pxPerSec) + 'px';
+    const chip = document.getElementById('nle-time-chip');
+    const x = this.playhead * this.pxPerSec;
+    if (ph) ph.style.left = x + 'px';
+    if (chip) {
+      chip.style.left = x + 'px';
+      chip.textContent = this._fmt(this.playhead);
+    }
     if (this.wsVocals && this.duration > 0) {
       try { this.wsVocals.seekTo(Math.min(1, this.playhead / this.duration)); } catch(e){}
     }
@@ -690,16 +841,23 @@ window.DubStudioNLE = {
     if (!vp || vp.dataset.bound) return;
     vp.dataset.bound = '1';
     vp.addEventListener('scroll', () => this.renderVisibleClips(false));
-    window.addEventListener('resize', () => this.renderVisibleClips(true));
+    window.addEventListener('resize', () => { this.renderVisibleClips(true); this._zoomWaves(); });
     const ruler = document.getElementById('nle-ruler');
     if (ruler) {
-      ruler.addEventListener('click', (e) => {
+      let scrubbing = false;
+      const seekFromEvent = (e) => {
         const rect = ruler.getBoundingClientRect();
         const x = e.clientX - rect.left;
         const t = Math.max(0, x / this.pxPerSec);
         this.seekVideo(t);
         window.dispatchEvent(new CustomEvent('nle-seek', { detail: { time: t } }));
+      };
+      ruler.addEventListener('pointerdown', (e) => {
+        scrubbing = true;
+        seekFromEvent(e);
       });
+      ruler.addEventListener('pointermove', (e) => { if (scrubbing) seekFromEvent(e); });
+      window.addEventListener('pointerup', () => { scrubbing = false; });
     }
   }
 };
@@ -2186,7 +2344,7 @@ def main_page() -> None:
             with ui.row().classes("w-full items-center justify-between flex-wrap gap-2"):
                 with ui.row().classes("items-center gap-3 min-w-0 flex-wrap"):
                     ui.label("Multi-Track Magnetic Timeline").classes("text-sm font-bold text-[#00E5FF]")
-                    tl_legend = ui.label("Track 1: Khmer Dub  •  Track 2: Original Vocals  •  Track 3: BG Music & SFX").classes("text-xs text-gray-400")
+                    tl_legend = ui.label("Drag clips to move • drag edges to trim • click ruler to seek").classes("text-xs text-gray-400")
                 with ui.row().classes("items-center gap-2"):
                     ui.label("Zoom").classes("text-xs text-gray-400")
                     zoom_slider = ui.slider(min=10, max=120, step=5, value=40).props("color=cyan dense").classes("w-36")
@@ -2200,13 +2358,34 @@ def main_page() -> None:
 
             timeline_html = ui.html(
                 """
-                <div id="nle-timeline-viewport" class="nle-scroll" style="height:192px; width:100%;">
-                  <div id="nle-timeline-inner" style="position:relative; height:190px; min-width:100%;">
-                    <div id="nle-playhead" style="left:0px;"></div>
-                    <div id="nle-ruler" style="position:relative; height:22px; background:#1A1A1F; border-bottom:1px solid #2A2A30; cursor:pointer;"></div>
-                    <div id="nle-dub-track" style="position:relative; height:50px; border-bottom:1px solid #222228; background:#121216;"></div>
-                    <div id="ws-vocals" style="position:relative; height:50px; border-bottom:1px solid #222228; background:#0F1418;"></div>
-                    <div id="ws-sfx" style="position:relative; height:50px; background:#12101A;"></div>
+                <div id="nle-timeline-wrap">
+                  <div id="nle-gutter">
+                    <div class="tl-gutter-cell" style="height:26px; align-items:flex-start;">
+                      <span class="tl-gutter-title" style="color:#00E5FF;">TIMELINE</span>
+                    </div>
+                    <div class="tl-gutter-cell" style="height:58px;">
+                      <span class="tl-gutter-title">&#127908; Khmer Dub</span>
+                      <span class="tl-gutter-sub" id="nle-gutter-dub-sub">0 clips</span>
+                      <span class="tl-gutter-sub" id="nle-gutter-zoom">Zoom: 40 px/s</span>
+                    </div>
+                    <div class="tl-gutter-cell" style="height:54px;">
+                      <span class="tl-gutter-title" style="color:#8B5CF6;">&#127908; Original Vocals</span>
+                      <span class="tl-gutter-sub">Separated voice stem</span>
+                    </div>
+                    <div class="tl-gutter-cell" style="height:54px;">
+                      <span class="tl-gutter-title" style="color:#22C55E;">&#127925; Music &amp; SFX</span>
+                      <span class="tl-gutter-sub">Background (no voice)</span>
+                    </div>
+                  </div>
+                  <div id="nle-timeline-viewport" class="nle-scroll" style="height:200px; width:100%;">
+                    <div id="nle-timeline-inner" style="position:relative; height:196px; min-width:100%;">
+                      <div id="nle-playhead" style="left:0px;"></div>
+                      <div id="nle-time-chip" style="left:0px;">00:00.0</div>
+                      <div id="nle-ruler"></div>
+                      <div id="nle-dub-track"></div>
+                      <div id="ws-vocals"></div>
+                      <div id="ws-sfx"></div>
+                    </div>
                   </div>
                 </div>
                 <audio id="nle-clip-preview" style="display:none;"></audio>
