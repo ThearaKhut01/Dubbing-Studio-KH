@@ -1110,7 +1110,19 @@ window.DubStudioStudio = {
     const st = this.state;
     const style = st.style || null;
     const now = this.video ? this.video.currentTime : 0;
-    const seg = (st.segments || []).find(s => now >= s.start && now <= s.end);
+    let seg = (st.segments || []).find(s => now >= s.start && now <= s.end);
+    let isPreview = false;
+    if (!seg) {
+      // Real-time editing preview: show the selected segment (or a demo line)
+      // whenever the playhead is outside any segment, so style changes are
+      // always visible on the monitor.
+      seg = (st.segments || []).find(s => s.id === st.selected) || null;
+      if (seg && seg.khmer) isPreview = true;
+      if (!seg) {
+        seg = { id: 0, start: 0, end: 0, khmer: 'អត្ថបទស្លីក្រូបថ្មីនឹងបង្ហាញនៅទីនេះ — Subtitle Preview' };
+        isPreview = true;
+      }
+    }
     layer.innerHTML = '';
     if (!seg || !seg.khmer || !style || !style.name) return;
 
@@ -2818,6 +2830,85 @@ def main_page() -> None:
                         bypass_warn_lbl.visible = bool(ctrl.settings.bypass_demucs)
 
         # ----------------------------------------------------------------------
+        # Vertical splitter: drag to resize the workspace grid height
+        ui.html(
+            """
+            <div id="nle-vsplit" title="Drag to resize workspace height">
+              <div class="nle-vsplit-grip"></div>
+            </div>
+            <style>
+              #nle-vsplit {
+                height: 12px;
+                margin: 0 0 2px 0;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                cursor: row-resize;
+                user-select: none;
+                touch-action: none;
+              }
+              #nle-vsplit:hover .nle-vsplit-grip,
+              #nle-vsplit.dragging .nle-vsplit-grip {
+                background: #00E5FF;
+                box-shadow: 0 0 8px rgba(0, 229, 255, 0.55);
+              }
+              .nle-vsplit-grip {
+                width: 140px;
+                height: 4px;
+                border-radius: 2px;
+                background: #3A3A44;
+                transition: background 0.15s ease, box-shadow 0.15s ease;
+              }
+            </style>
+                        """
+        )
+        ui.add_body_html(
+            """
+            <script>
+            (function(){
+              var tries = 0;
+              var timer = setInterval(function(){
+                tries += 1;
+                var bar = document.getElementById('nle-vsplit');
+                var grid = bar && bar.parentElement ? bar.parentElement.previousElementSibling : null;
+                if ((!bar || !grid) && tries < 80) return;
+                clearInterval(timer);
+                if (!bar || !grid || bar.dataset.vsBound) return;
+                bar.dataset.vsBound = '1';
+                function clamp(px){
+                  var maxH = Math.max(380, window.innerHeight * 0.82);
+                  return Math.max(300, Math.min(maxH, px));
+                }
+                function apply(px){ grid.style.height = clamp(px) + 'px'; }
+                var saved = parseFloat(localStorage.getItem('nleGridH') || '');
+                if (saved && !isNaN(saved)) apply(saved);
+                var dragging = false, y0 = 0, h0 = 0;
+                bar.addEventListener('mousedown', function(e){
+                  dragging = true; y0 = e.clientY;
+                  h0 = grid.getBoundingClientRect().height;
+                  bar.classList.add('dragging');
+                  document.body.style.userSelect = 'none';
+                  document.body.style.cursor = 'row-resize';
+                  e.preventDefault();
+                });
+                window.addEventListener('mousemove', function(e){
+                  if (!dragging) return;
+                  apply(h0 + (e.clientY - y0));
+                });
+                window.addEventListener('mouseup', function(){
+                  if (!dragging) return;
+                  dragging = false;
+                  bar.classList.remove('dragging');
+                  document.body.style.userSelect = '';
+                  document.body.style.cursor = '';
+                  try { localStorage.setItem('nleGridH', String(Math.round(grid.getBoundingClientRect().height))); } catch(err) {}
+                });
+              }, 250);
+            })();
+            </script>
+            """
+        )
+
         # PANE 4 (Bottom Full-Width): Multi-Track Magnetic Timeline
         # ----------------------------------------------------------------------
         with ui.column().classes("w-full min-w-0 nle-panel p-2.5 gap-1.5 overflow-hidden"):
@@ -3623,6 +3714,7 @@ def main_page() -> None:
                 {"id": s.id, "start": s.start, "end": s.end, "khmer": s.khmer_text}
                 for s in ctrl.project.segments
             ],
+            "selected": ctrl.selected_seg_id,
             "editing": ctrl.studio_editing if editing is None else editing,
         }
         ui.run_javascript(f"window.DubStudioStudio && window.DubStudioStudio.apply({json.dumps(payload)});")
@@ -3683,6 +3775,7 @@ def main_page() -> None:
         ui.run_javascript(f"window.DubStudioNLE.seekVideo({ctrl.playhead_sec});")
         render_script_bin()
         render_inspector()
+        push_studio_state()
 
     def _on_clip_moved_js(e):
         if not ctrl.project:
