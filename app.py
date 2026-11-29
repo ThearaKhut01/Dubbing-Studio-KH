@@ -1160,7 +1160,9 @@ window.DubStudioStudio = {
     const block = document.createElement('div');
     if (style.karaoke) {
       const words = lines.join('\n').split(/\s+/);
-      const prog = Math.max(0, Math.min(1, (now - seg.start) / Math.max(0.2, seg.end - seg.start)));
+      const prog = isPreview
+        ? 0.35  // static sample so the karaoke effect shows while paused
+        : Math.max(0, Math.min(1, (now - seg.start) / Math.max(0.2, seg.end - seg.start)));
       const nOn = Math.round(prog * words.length);
       box.style.whiteSpace = 'pre-wrap';
       const hlColor = '#FFD400';
@@ -1183,6 +1185,12 @@ window.DubStudioStudio = {
     else box.style.bottom = mv + 'px';
 
     layer.appendChild(box);
+    if (isPreview) {
+      const tag = document.createElement('div');
+      tag.textContent = 'PREVIEW';
+      tag.style.cssText = 'position:absolute;top:4px;right:6px;font:9px ui-monospace,monospace;color:#9CA3AF;background:rgba(0,0,0,0.55);padding:1px 5px;border-radius:3px;pointer-events:none;';
+      layer.appendChild(tag);
+    }
   },
 
   renderMasks() {
@@ -2690,7 +2698,7 @@ def main_page() -> None:
                 with video_stage:
                     video_html = ui.html(
                         '<div class="text-xs text-gray-500">Import a video to preview</div>'
-                    ).classes("nle-video-wrap")
+                    ).classes("nle-video-wrap flex-1 min-h-0")
 
                     subtitle_overlay = ui.label("").classes(
                         "khmer-font absolute bottom-3 left-3 right-3 text-center text-sm font-bold "
@@ -3639,10 +3647,25 @@ def main_page() -> None:
             muted_attr = "muted"
 
         video_html.content = f"""
-        <div id="nle-video-stage" style="position:relative; width:100%; background:#000; overflow:hidden; border-radius:6px;">
-          <video id="nle-video" src="{v_url}" {muted_attr} controls playsinline style="width:100%; display:block;"></video>
+        <div id="nle-video-stage" style="position:relative; width:100%; height:100%; min-height:220px; background:#000; overflow:hidden; border-radius:6px; display:flex; align-items:center; justify-content:center;">
+          <video id="nle-video" src="{v_url}" {muted_attr} playsinline style="max-width:100%; max-height:100%; width:auto; height:auto; display:block;" oncontextmenu="return false;"></video>
           <div id="nle-mask-layer" style="position:absolute; left:0; top:0; width:100%; height:100%; pointer-events:{'auto' if ctrl.studio_editing else 'none'}; z-index:30;"></div>
           <div id="nle-sub-layer" style="position:absolute; left:0; top:0; width:100%; height:100%; pointer-events:none; z-index:35;"></div>
+          <div id="nle-vctrl" style="position:absolute; left:0; right:0; bottom:0; z-index:50; padding:4px 10px 6px 10px; background:linear-gradient(180deg, rgba(0,0,0,0) 0%, rgba(0,0,0,0.72) 45%); pointer-events:auto;">
+            <div id="nle-seek-track" style="position:relative; height:5px; border-radius:3px; background:rgba(255,255,255,0.25); cursor:pointer; margin-bottom:4px;">
+              <div id="nle-seek-fill" style="position:absolute; left:0; top:0; bottom:0; width:0%; background:#00E5FF; border-radius:3px;"></div>
+            </div>
+            <div style="display:flex; align-items:center; gap:8px;">
+              <button id="nle-vc-play" style="background:transparent; border:none; color:#fff; cursor:pointer; display:flex; align-items:center; padding:0;">
+                <i class="material-icons" style="font-size:20px;">play_arrow</i>
+              </button>
+              <span id="nle-vc-time" style="font:10px ui-monospace,monospace; color:#E5E7EB;">00:00.0 / 00:00.0</span>
+              <span style="flex:1;"></span>
+              <i id="nle-vc-vol-icon" class="material-icons" style="font-size:18px; color:#fff; cursor:pointer;">volume_up</i>
+              <input id="nle-vc-vol" type="range" min="0" max="100" value="100" style="width:64px; accent-color:#00E5FF; cursor:pointer;">
+              <i id="nle-vc-fs" class="material-icons" style="font-size:18px; color:#fff; cursor:pointer;">fullscreen</i>
+            </div>
+          </div>
         </div>
         {dub_audio_tag}
         """
@@ -3656,6 +3679,51 @@ def main_page() -> None:
                 if (vid && !vid.dataset.bound) {
                   vid.dataset.bound = '1';
                   if (window.DubStudioStudio) window.DubStudioStudio.bind();
+                  // ---- custom monitor control bar ----
+                  var stage = document.getElementById('nle-video-stage');
+                  var fill = document.getElementById('nle-seek-fill');
+                  var track = document.getElementById('nle-seek-track');
+                  var vcPlay = document.getElementById('nle-vc-play');
+                  var vcTime = document.getElementById('nle-vc-time');
+                  var vcVol = document.getElementById('nle-vc-vol');
+                  var vcVolIcon = document.getElementById('nle-vc-vol-icon');
+                  var vcFs = document.getElementById('nle-vc-fs');
+                  var dubEl = document.getElementById('nle-dub-audio');
+                  function vcFmt(t){ var m=Math.floor(t/60), s=Math.floor(t%60), d=Math.floor((t%1)*10); return String(m).padStart(2,'0')+':'+String(s).padStart(2,'0')+'.'+d; }
+                  function vcUpd(){
+                    if (vid.duration) { fill.style.width = (vid.currentTime/vid.duration*100)+'%'; }
+                    vcTime.textContent = vcFmt(vid.currentTime)+' / '+vcFmt(vid.duration||0);
+                    var ic = vcPlay.querySelector('i'); if (ic) ic.textContent = vid.paused ? 'play_arrow' : 'pause';
+                  }
+                  vid.addEventListener('timeupdate', vcUpd);
+                  vid.addEventListener('seeked', vcUpd);
+                  vid.addEventListener('play', vcUpd);
+                  vid.addEventListener('pause', vcUpd);
+                  vid.addEventListener('contextmenu', function(e){ e.preventDefault(); });
+                  vcUpd();
+                  if (vcPlay) vcPlay.addEventListener('click', function(){ if (vid.paused) vid.play(); else vid.pause(); });
+                  if (track) {
+                    var seeking = false;
+                    var seekTo = function(e){ if (!vid.duration) return; var r = track.getBoundingClientRect(); var f = Math.max(0, Math.min(1, (e.clientX - r.left)/r.width)); window.DubStudioNLE.seekVideo(f * vid.duration); };
+                    track.addEventListener('pointerdown', function(e){ seeking = true; seekTo(e); });
+                    window.addEventListener('pointermove', function(e){ if (seeking) seekTo(e); });
+                    window.addEventListener('pointerup', function(){ seeking = false; });
+                  }
+                  if (vcVol) vcVol.addEventListener('input', function(){
+                    var val = (parseFloat(vcVol.value) || 0) / 100;
+                    vid.volume = val; vid.muted = val === 0;
+                    if (dubEl) { dubEl.volume = val; dubEl.muted = val === 0; }
+                    if (vcVolIcon) vcVolIcon.textContent = val === 0 ? 'volume_off' : 'volume_up';
+                  });
+                  if (vcVolIcon) vcVolIcon.addEventListener('click', function(){
+                    var muted = vid.muted;
+                    vid.muted = !muted; if (dubEl) dubEl.muted = !muted;
+                    vcVolIcon.textContent = (!muted) ? 'volume_off' : 'volume_up';
+                  });
+                  if (vcFs && stage) vcFs.addEventListener('click', function(){
+                    if (document.fullscreenElement) { document.exitFullscreen(); }
+                    else if (stage.requestFullscreen) { stage.requestFullscreen(); }
+                  });
                   vid.addEventListener('timeupdate', () => {
                     window.DubStudioNLE.updatePlayhead(vid.currentTime);
                     window.emitEvent('nle-timeupdate', { time: vid.currentTime, duration: vid.duration || 0 });
