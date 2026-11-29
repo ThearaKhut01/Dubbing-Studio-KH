@@ -2102,7 +2102,7 @@ def main_page() -> None:
                     sfx_slider = ui.slider(min=-24, max=6, step=0.5, value=ctrl.settings.sfx_volume_db).props("color=cyan dense")
 
                     def _on_sfx_change(e):
-                        val = float(e.value)
+                        val = float(e.args if not isinstance(e.args, (list, tuple)) else e.args[0])
                         sfx_db_lbl.text = f"{val:+.1f} dB"
                         ctrl.settings.sfx_volume_db = val
                         save_settings(ctrl.settings)
@@ -2118,7 +2118,7 @@ def main_page() -> None:
                     duck_slider = ui.slider(min=-24, max=0, step=1.0, value=ctrl.settings.ducking_db).props("color=cyan dense")
 
                     def _on_duck_change(e):
-                        val = float(e.value)
+                        val = float(e.args if not isinstance(e.args, (list, tuple)) else e.args[0])
                         duck_db_lbl.text = f"{val:+.1f} dB"
                         ctrl.settings.ducking_db = val
                         save_settings(ctrl.settings)
@@ -2131,7 +2131,7 @@ def main_page() -> None:
                     burn_switch = ui.switch("Burn-in Khmer Subtitles on MP4 Export", value=ctrl.settings.burn_subtitles).props("color=cyan dense")
 
                     def _on_burn_change(e):
-                        val = bool(e.value)
+                        val = bool(e.args if not isinstance(e.args, (list, tuple)) else e.args[0])
                         ctrl.settings.burn_subtitles = val
                         save_settings(ctrl.settings)
                         if ctrl.project:
@@ -2192,7 +2192,8 @@ def main_page() -> None:
                     zoom_slider = ui.slider(min=10, max=120, step=5, value=40).props("color=cyan dense").classes("w-36")
 
                     def _on_zoom_change(e):
-                        ctrl.timeline_zoom_px_per_sec = float(e.value)
+                        raw = e.args if not isinstance(e.args, (list, tuple)) else e.args[0]
+                        ctrl.timeline_zoom_px_per_sec = float(raw)
                         sync_timeline_js()
 
                     zoom_slider.on("update:model-value", _on_zoom_change)
@@ -2377,7 +2378,14 @@ def main_page() -> None:
                     ui.label("Speech Speed").classes("text-xs text-gray-300")
                     spd_lbl = ui.label(f"{seg.speed_pct:+d}%").classes("text-xs font-mono text-[#00E5FF]")
                 spd_slider = ui.slider(min=-25, max=35, step=5, value=seg.speed_pct).props("color=cyan dense")
-                spd_slider.on("update:model-value", lambda e: setattr(spd_lbl, "text", f"{int(e.value):+d}%"))
+                spd_slider.on(
+                    "update:model-value",
+                    lambda e: setattr(
+                        spd_lbl,
+                        "text",
+                        f"{int(e.args if not isinstance(e.args, (list, tuple)) else e.args[0]):+d}%",
+                    ),
+                )
 
                 def _apply_seg_edits():
                     seg.khmer_text = (kh_area.value or "").strip()
